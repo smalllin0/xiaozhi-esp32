@@ -24,6 +24,7 @@ public:
 
     bool ListDir(const std::string& path, std::string& json, size_t capacity, size_t& count, size_t index = 0) const;
     bool Exists(const std::string& path) const;
+    static std::string FullPath(const std::string& path);
 
     FILE* Open(const std::string& path, const std::string& mode);
     bool Close(FILE* file);
@@ -34,7 +35,6 @@ public:
 
 private:
 
-    static std::string FullPath(const std::string& path);
     static bool EnsureParentDir(const std::string& path);
 
     sdmmc_card_t*   card_{nullptr};
