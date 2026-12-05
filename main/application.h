@@ -13,6 +13,7 @@
 #include <functional>
 #include <cstdint>
 #include <vector>
+#include <atomic>
 
 #include "protocol.h"
 #include "ota.h"
@@ -120,6 +121,20 @@ public:
     AecMode GetAecMode() const { return aec_mode_; }
     void PlaySound(const std::string_view& sound);
     AudioService& GetAudioService() { return audio_service_; }
+
+    /**
+     * 本地音频独占播放探测（板级注册，例如 TF 卡播放器）。
+     *
+     * 返回 true 时，服务器下发的 tts/start 会被丢弃并回一条 abort：本地播放期间
+     * 协议层没有"设备正在放本地音频"这种状态上报（上行只有 abort / listen / mcp），
+     * 能表达"别说了"的语义只有 abort。丢掉的 TTS 音频帧也不会进解码队列 ——
+     * OnIncomingAudio 只在 Speaking 状态下收包，这里不切状态就等于全丢。
+     *
+     * 注意：用户主动唤醒时板级应让 hook 返回 false，否则会把正常对话也拦截。
+     */
+    void SetLocalPlaybackHook(std::function<bool()> hook) {
+        local_playback_hook_ = std::move(hook);
+    }
     
     /**
      * Reset protocol resources (thread-safe)
@@ -135,6 +150,11 @@ private:
     std::mutex mutex_;
     std::deque<std::function<void()>> main_tasks_;
     std::unique_ptr<Protocol> protocol_;
+
+    /// @brief 板级注册的本地播放探测，见 SetLocalPlaybackHook
+    std::function<bool()> local_playback_hook_;
+    /// @brief 上一次因为本地播放而 abort 服务器的时间（us），用于节流
+    std::atomic<int64_t>  last_local_abort_us_{0};
     EventGroupHandle_t event_group_ = nullptr;
     esp_timer_handle_t clock_timer_handle_ = nullptr;
     esp_timer_handle_t startup_wake_word_hint_timer_ = nullptr;
