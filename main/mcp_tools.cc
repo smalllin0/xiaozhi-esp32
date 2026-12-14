@@ -13,7 +13,7 @@
 #include "lvgl_image.h"
 #include "lvgl_theme.h"
 #include "mcp_server.h"
-#include "settings.h"
+#include "my_nvs.h"
 #include "web_search_format.h"
 
 #define TAG "MCP"
@@ -451,8 +451,8 @@ void McpServer::AddUserOnlyTools() {
                     PropertyList({Property("url", kPropertyTypeString)}),
                     [](const PropertyList& properties) -> ReturnValue {
                         auto url = properties["url"].value<std::string>();
-                        Settings settings("assets", true);
-                        settings.SetString("download_url", url);
+                        MyNVS settings("assets", NVS_READWRITE);
+                        settings.write("download_url", url);
                         return true;
                     });
 }

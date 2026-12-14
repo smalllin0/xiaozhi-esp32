@@ -2,7 +2,7 @@
 #include "assets/lang_config.h"
 #include "gif/lvgl_gif.h"
 #include "lvgl_theme.h"
-#include "settings.h"
+#include "my_nvs.h"
 
 #include <esp_err.h>
 #include <esp_heap_caps.h>
@@ -78,8 +78,8 @@ LcdDisplay::LcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_handle_
     InitializeLcdThemes();
 
     // Load theme from settings
-    Settings settings("display", false);
-    std::string theme_name = settings.GetString("theme", "light");
+    MyNVS settings("display", NVS_READONLY);
+    std::string theme_name = [&](){ std::string v = ("light"); settings.read("theme", v); return v; }();
     current_theme_ = LvglThemeManager::GetInstance().GetTheme(theme_name);
 
     // Create a timer to hide the preview image

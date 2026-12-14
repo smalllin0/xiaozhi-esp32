@@ -5,7 +5,7 @@
 #include "button.h"
 #include "led/single_led.h"
 #include "mcp_server.h"
-#include "settings.h"
+#include "my_nvs.h"
 #include "config.h"
 #include "power_save_timer.h"
 #include "press_to_talk_mcp_tool.h"

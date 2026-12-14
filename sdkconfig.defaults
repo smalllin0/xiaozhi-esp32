@@ -85,3 +85,7 @@ CONFIG_LV_BUILD_DEMOS=n
 CONFIG_FATFS_API_ENCODING_UTF_8=y
 CONFIG_FATFS_LFN_HEAP=y
 CONFIG_FATFS_MAX_LFN=255
+
+# MyBackground 后台任务栈（KB）。opus 编解码等重栈回调在 Bg_Task 上运行，
+# 默认 10KB 会栈溢出；20 是组件 Kconfig 允许的上限。
+CONFIG_STACK_SIZE=20

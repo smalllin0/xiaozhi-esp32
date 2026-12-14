@@ -1,6 +1,6 @@
 #include "power_save_timer.h"
 #include "application.h"
-#include "settings.h"
+#include "my_nvs.h"
 
 #include <esp_log.h>
 
@@ -55,8 +55,8 @@ void PowerSaveTimer::SetEnabled(bool enabled) {
 // board's constructor defaults; 0 disables that step; when sleep_mode is off
 // both steps are disabled. Numeric changes keep the current idle countdown.
 void PowerSaveTimer::ApplySettings() {
-    Settings settings("wifi", false);
-    const bool sleep_enabled = settings.GetBool("sleep_mode", true);
+    MyNVS settings("wifi", NVS_READONLY);
+    const bool sleep_enabled = [&](){ bool v = (true); settings.read("sleep_mode", v); return v; }();
     int eff_sleep = -1;
     int eff_shutdown = -1;
     if (sleep_enabled) {
@@ -69,8 +69,8 @@ void PowerSaveTimer::ApplySettings() {
         };
         // NVS keys are limited to 15 characters.
         eff_sleep =
-            seconds_from_minutes(settings.GetInt("sleep_dim_min", -1), default_seconds_to_sleep_);
-        eff_shutdown = seconds_from_minutes(settings.GetInt("sleep_off_min", -1),
+            seconds_from_minutes([&](){ int32_t v = (-1); settings.read("sleep_dim_min", v); return v; }(), default_seconds_to_sleep_);
+        eff_shutdown = seconds_from_minutes([&](){ int32_t v = (-1); settings.read("sleep_off_min", v); return v; }(),
                                             default_seconds_to_shutdown_);
     }
     if (eff_sleep != seconds_to_sleep_ || eff_shutdown != seconds_to_shutdown_) {

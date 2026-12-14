@@ -1,6 +1,6 @@
 #include "audio_codec.h"
 #include "board.h"
-#include "settings.h"
+#include "my_nvs.h"
 
 #include <esp_log.h>
 #include <cstring>
@@ -27,8 +27,8 @@ bool AudioCodec::InputData(std::vector<int16_t>& data) {
 }
 
 void AudioCodec::Start() {
-    Settings settings("audio", false);
-    output_volume_ = settings.GetInt("output_volume", output_volume_);
+    MyNVS settings("audio", NVS_READONLY);
+    output_volume_ = [&](){ int32_t v = (output_volume_); settings.read("output_volume", v); return v; }();
     if (output_volume_ <= 0) {
         ESP_LOGW(TAG, "Output volume value (%d) is too small, setting to default (10)", output_volume_);
         output_volume_ = 10;
@@ -41,8 +41,8 @@ void AudioCodec::SetOutputVolume(int volume) {
     output_volume_ = volume;
     ESP_LOGI(TAG, "Set output volume to %d", output_volume_);
     
-    Settings settings("audio", true);
-    settings.SetInt("output_volume", output_volume_);
+    MyNVS settings("audio", NVS_READWRITE);
+    settings.write("output_volume", output_volume_);
 }
 
 void AudioCodec::SetInputGain(float gain) {

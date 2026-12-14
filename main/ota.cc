@@ -2,7 +2,7 @@
 #include "assets/lang_config.h"
 #include "cjson_utils.h"
 #include "protocols/protocol.h"
-#include "settings.h"
+#include "my_nvs.h"
 #include "system_info.h"
 
 #include <freertos/FreeRTOS.h>
@@ -88,8 +88,8 @@ Ota::~Ota() {
 }
 
 std::string Ota::GetCheckVersionUrl() {
-    Settings settings("wifi", false);
-    std::string url = settings.GetString("ota_url");
+    MyNVS settings("wifi", NVS_READONLY);
+    std::string url = [&](){ std::string v = (""); settings.read("ota_url", v); return v; }();
     if (!IsValidUrl(url)) {
         ESP_LOGW(TAG, "Ignoring invalid saved OTA URL; using the default");
         url.clear();
@@ -213,16 +213,16 @@ NetworkResult<> Ota::CheckVersion() {
     has_mqtt_config_ = false;
     cJSON *mqtt = cJSON_GetObjectItem(root, "mqtt");
     if (cJSON_IsObject(mqtt)) {
-        Settings settings("mqtt", true);
+        MyNVS settings("mqtt", NVS_READWRITE);
         cJSON *item = NULL;
         cJSON_ArrayForEach(item, mqtt) {
             if (cJSON_IsString(item)) {
-                if (settings.GetString(item->string) != item->valuestring) {
-                    settings.SetString(item->string, item->valuestring);
+                if ([&](){ std::string v = (""); settings.read(item->string, v); return v; }() != item->valuestring) {
+                    settings.write(item->string, item->valuestring);
                 }
             } else if (cJSON_IsNumber(item)) {
-                if (settings.GetInt(item->string) != item->valueint) {
-                    settings.SetInt(item->string, item->valueint);
+                if ([&](){ int32_t v = (0); settings.read(item->string, v); return v; }() != item->valueint) {
+                    settings.write(item->string, item->valueint);
                 }
             }
         }
@@ -234,16 +234,16 @@ NetworkResult<> Ota::CheckVersion() {
     has_websocket_config_ = false;
     cJSON *websocket = cJSON_GetObjectItem(root, "websocket");
     if (cJSON_IsObject(websocket)) {
-        Settings settings("websocket", true);
+        MyNVS settings("websocket", NVS_READWRITE);
         cJSON *item = NULL;
         cJSON_ArrayForEach(item, websocket) {
             if (cJSON_IsString(item)) {
-                if (settings.GetString(item->string) != item->valuestring) {
-                    settings.SetString(item->string, item->valuestring);
+                if ([&](){ std::string v = (""); settings.read(item->string, v); return v; }() != item->valuestring) {
+                    settings.write(item->string, item->valuestring);
                 }
             } else if (cJSON_IsNumber(item)) {
-                if (settings.GetInt(item->string) != item->valueint) {
-                    settings.SetInt(item->string, item->valueint);
+                if ([&](){ int32_t v = (0); settings.read(item->string, v); return v; }() != item->valueint) {
+                    settings.write(item->string, item->valueint);
                 }
             }
         }

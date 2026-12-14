@@ -18,6 +18,7 @@
 #include "protocol.h"
 #include "ota.h"
 #include "audio_service.h"
+#include "my_background.h"
 #include "device_state.h"
 #include "device_state_machine.h"
 #include "notify/notify_player.h"
@@ -80,7 +81,7 @@ public:
     bool SetDeviceState(DeviceState state);
 
     /**
-     * Schedule a callback to be executed in the main task
+     * Schedule a callback to be executed on the shared background task
      */
     void Schedule(std::function<void()>&& callback);
     void NotifyProtocolPending() { xEventGroupSetBits(event_group_, MAIN_EVENT_PROTOCOL_PENDING); }
@@ -147,8 +148,6 @@ private:
     Application();
     ~Application();
 
-    std::mutex mutex_;
-    std::deque<std::function<void()>> main_tasks_;
     std::unique_ptr<Protocol> protocol_;
 
     /// @brief 板级注册的本地播放探测，见 SetLocalPlaybackHook

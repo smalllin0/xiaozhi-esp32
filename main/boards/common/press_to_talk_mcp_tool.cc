@@ -7,8 +7,8 @@ PressToTalkMcpTool::PressToTalkMcpTool() : press_to_talk_enabled_(false) {}
 
 void PressToTalkMcpTool::Initialize() {
     // 从设置中读取当前状态
-    Settings settings("vendor");
-    press_to_talk_enabled_ = settings.GetInt("press_to_talk", 0) != 0;
+    MyNVS settings("vendor", NVS_READONLY);
+    press_to_talk_enabled_ = [&](){ int32_t v = (0); settings.read("press_to_talk", v); return v; }() != 0;
 
     // 注册MCP工具
     auto& mcp_server = McpServer::GetInstance();
@@ -46,7 +46,7 @@ ToolResult PressToTalkMcpTool::HandleSetPressToTalk(const PropertyList& properti
 void PressToTalkMcpTool::SetPressToTalkEnabled(bool enabled) {
     press_to_talk_enabled_ = enabled;
 
-    Settings settings("vendor", true);
-    settings.SetInt("press_to_talk", enabled ? 1 : 0);
+    MyNVS settings("vendor", NVS_READWRITE);
+    settings.write("press_to_talk", enabled ? 1 : 0);
     ESP_LOGI(TAG, "Press to talk enabled: %d", enabled);
 }

@@ -9,13 +9,12 @@
 
 #include "board.h"
 #include "http.h"
+#include "my_background.h"
 #include "ogg_demuxer.h"
 
 namespace {
 constexpr int kHttpTimeoutMs = 5000;
 constexpr size_t kHttpReadBufferSize = 1024;
-constexpr uint32_t kNotifyTaskStackSize = 6144;
-constexpr UBaseType_t kNotifyTaskPriority = 2;
 const char* TAG = "NotifyPlayer";
 
 bool IsSupportedUrl(const std::string& url) {
@@ -62,15 +61,12 @@ bool NotifyPlayer::Start(std::string audio_url, std::vector<NotifySubtitle> subt
         completion_reported_ = false;
     }
 
-    BaseType_t created = xTaskCreate(WorkerEntry, "notify_http", kNotifyTaskStackSize, this,
-                                     kNotifyTaskPriority, &task_handle_);
-    if (created != pdPASS) {
-        ESP_LOGE(TAG, "Failed to create notification HTTP task");
+    if (!MyBackground::GetInstance().Schedule("notify", WorkerEntry, nullptr, this)) {
+        ESP_LOGE(TAG, "Failed to schedule notification HTTP task");
         std::lock_guard<std::mutex> lock(mutex_);
         active_ = false;
         worker_running_ = false;
         cancelled_ = true;
-        task_handle_ = nullptr;
         return false;
     }
     return true;
@@ -165,10 +161,10 @@ void NotifyPlayer::OnPlaybackDrained() {
     }
 }
 
-void NotifyPlayer::WorkerEntry(void* arg) {
+bool NotifyPlayer::WorkerEntry(void* arg) {
     auto* player = static_cast<NotifyPlayer*>(arg);
     player->WorkerTask();
-    vTaskDelete(nullptr);
+    return false;
 }
 
 void NotifyPlayer::WorkerTask() {
@@ -217,7 +213,7 @@ void NotifyPlayer::WorkerTask() {
                             playback_drained_ = false;
                         }
 
-                        if (!audio_service_.PushPacketToDecodeQueue(std::move(packet), true)) {
+                        if (!audio_service_.PushPacketToDecodeQueue(std::move(packet), false)) {
                             packet_error = true;
                             return;
                         }
@@ -270,7 +266,6 @@ void NotifyPlayer::WorkerTask() {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         worker_running_ = false;
-        task_handle_ = nullptr;
         if (!cancelled_ && active_ && playback_id == playback_id_) {
             if (!success) {
                 callback = CompleteLocked(completed_playback_id);

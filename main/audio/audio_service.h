@@ -191,10 +191,12 @@ private:
 
     EventGroupHandle_t event_group_;
 
-    // Audio encode / decode
+    // Audio encode / decode. Only the input task is realtime; encode/decode/output
+    // are one-shot jobs on the shared background task.
     TaskHandle_t audio_input_task_handle_ = nullptr;
-    TaskHandle_t audio_output_task_handle_ = nullptr;
-    TaskHandle_t opus_codec_task_handle_ = nullptr;
+    std::atomic<bool> encode_scheduled_{false};
+    std::atomic<bool> decode_scheduled_{false};
+    std::atomic<bool> output_scheduled_{false};
     std::mutex audio_queue_mutex_;
     std::condition_variable audio_queue_cv_;
     // Testing records up to AUDIO_TESTING_MAX_DURATION_MS, then swaps into the
@@ -231,8 +233,21 @@ private:
     std::chrono::steady_clock::time_point last_output_time_;
 
     void AudioInputTask();
-    void AudioOutputTask();
-    void OpusCodecTask();
+    void ProcessEncodeQueue();
+    void ProcessDecodeQueue();
+    void ProcessOutputQueue();
+    void DemuxAndQueueSound(const std::string& ogg);
+
+    static bool BgEncodeTask(void* arg);
+    static bool BgDecodeTask(void* arg);
+    static bool BgOutputTask(void* arg);
+    static bool BgPlaySoundTask(void* arg);
+    static void BgPlaySoundFree(void* arg);
+
+    void ScheduleEncodeTask();
+    void ScheduleDecodeTask();
+    void ScheduleOutputTask();
+
     void PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t>&& pcm);
     bool InitializeAudioEngine();
     void SetDecodeSampleRate(int sample_rate, int frame_duration);

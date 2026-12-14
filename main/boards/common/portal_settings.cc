@@ -2,7 +2,7 @@
 
 #include "mcp_tools.h"
 #include "ota.h"
-#include "settings.h"
+#include "my_nvs.h"
 
 #include <nvs.h>
 
@@ -431,8 +431,8 @@ SaveResult SaveOta(const Values& values) {
     return StorageError(result);
 }
 
-Value ReadMinutes(Settings& settings, const char* key) {
-    const auto value = settings.GetInt(key, -1);
+Value ReadMinutes(MyNVS& settings, const char* key) {
+    const auto value = [&](){ int32_t v = (-1); settings.read(key, v); return v; }();
     if (value >= 0 && value <= 1440) {
         return value;
     }
@@ -440,8 +440,8 @@ Value ReadMinutes(Settings& settings, const char* key) {
 }
 
 Values LoadSleep() {
-    Settings settings("wifi", false);
-    return {{"enabled", settings.GetBool("sleep_mode", true)},
+    MyNVS settings("wifi", NVS_READONLY);
+    return {{"enabled", [&](){ bool v = (true); settings.read("sleep_mode", v); return v; }()},
             {"dim", ReadMinutes(settings, "sleep_dim_min")},
             {"off", ReadMinutes(settings, "sleep_off_min")}};
 }
@@ -497,8 +497,8 @@ std::vector<wifi_config::Group> MakeXiaozhiPortalSettings() {
                      .max_length = Ota::kMaxUrlLength}},
          .translations = kOtaTranslations,
          .load = [] {
-             Settings settings("wifi", false);
-             auto url = settings.GetString("ota_url");
+             MyNVS settings("wifi", NVS_READONLY);
+             auto url = [&](){ std::string v = (""); settings.read("ota_url", v); return v; }();
              if (!Ota::IsValidUrl(url)) {
                  url.clear();
              }

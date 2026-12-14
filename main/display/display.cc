@@ -9,7 +9,7 @@
 #include "audio_codec.h"
 #include "board.h"
 #include "lvgl_display/lvgl_image.h"
-#include "settings.h"
+#include "my_nvs.h"
 
 #define TAG "Display"
 
@@ -48,8 +48,8 @@ void Display::ClearChatMessages() {
 
 void Display::SetTheme(Theme* theme) {
     current_theme_ = theme;
-    Settings settings("display", true);
-    settings.SetString("theme", theme->name());
+    MyNVS settings("display", NVS_READWRITE);
+    settings.write("theme", theme->name());
 }
 
 void Display::SetPowerSaveMode(bool on) { ESP_LOGW(TAG, "SetPowerSaveMode: %d", on); }

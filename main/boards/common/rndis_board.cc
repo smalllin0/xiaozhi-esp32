@@ -2,7 +2,7 @@
 #include "display.h"
 #include "application.h"
 #include "system_info.h"
-#include "settings.h"
+#include "my_nvs.h"
 #include "assets/lang_config.h"
 
 #include <freertos/FreeRTOS.h>

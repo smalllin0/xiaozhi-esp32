@@ -2,7 +2,7 @@
 #include "assets/lang_config.h"
 #include "lvgl_font.h"
 #include "lvgl_theme.h"
-#include "settings.h"
+#include "my_nvs.h"
 
 #include <algorithm>
 #include <string>
@@ -452,8 +452,8 @@ void OledDisplay::SetPowerSaveMode(bool on) {
         static constexpr char kPowerSaveDisplayOffKey[] = "ps_display_off";
         static_assert(sizeof(kPowerSaveDisplayOffKey) <= NVS_KEY_NAME_MAX_SIZE,
                       "NVS key name must fit in 15 characters");
-        Settings settings("wifi", false);
-        if (settings.GetBool(kPowerSaveDisplayOffKey, false)) {
+        MyNVS settings("wifi", NVS_READONLY);
+        if ([&](){ bool v = (false); settings.read(kPowerSaveDisplayOffKey, v); return v; }()) {
             esp_lcd_panel_disp_on_off(panel_, !on);
         }
     }

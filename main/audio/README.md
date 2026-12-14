@@ -71,7 +71,7 @@ flowchart LR
     Engine --> Wake[Wake-word event]
     Engine --> PCM[16 kHz mono PCM]
     PCM --> EncodeQueue[audio_encode_queue_]
-    EncodeQueue --> Opus[OpusCodecTask]
+    EncodeQueue --> Opus[BgEncodeTask]
     Opus --> SendQueue[audio_send_queue_]
     SendQueue --> App[Application / network]
 ```
@@ -86,18 +86,20 @@ also stays active during voice processing when device AEC is requested.
 ```mermaid
 flowchart LR
     App[Application / network] --> DecodeQueue[audio_decode_queue_]
-    DecodeQueue --> Opus[OpusCodecTask]
+    DecodeQueue --> Opus[BgDecodeTask]
     Opus --> PlaybackQueue[audio_playback_queue_]
-    PlaybackQueue --> Output[AudioOutputTask]
+    PlaybackQueue --> Output[BgOutputTask]
     Output --> Codec[AudioCodec]
     Codec --> Speaker[Speaker]
 ```
 
 ## Tasks and power management
 
-- `AudioInputTask` reads codec input and feeds the selected engine.
-- `AudioOutputTask` drains decoded PCM to the codec output.
-- `OpusCodecTask` encodes uplink PCM and decodes downlink packets.
+- `AudioInputTask` is the only dedicated audio task; it reads codec input and
+  feeds the selected engine.
+- Opus encoding, decoding and PCM output run as one-shot jobs on the shared
+  `MyBackground` task (`BgEncodeTask` / `BgDecodeTask` / `BgOutputTask`), armed
+  only when queues have work.
 - `AfeAudioEngine` has its own AFE fetch task on S3/P4/S31.
 
 The audio power timer still enables and disables codec ADC/DAC channels based on
@@ -105,9 +107,10 @@ activity; the engine refactor does not change that policy.
 
 ## Queue and allocation policy
 
-The service queues use compile-time fixed-capacity storage. Their existing drop,
-wait, and playback-drain policies remain unchanged, but queue growth no longer
-allocates deque nodes. `AudioTask` values are stored directly, and Opus encoding
-writes into the packet payload instead of allocating a second temporary output
-buffer. Packet and PCM buffer pools should only be added after target-side heap
-and latency measurements justify their additional ownership complexity.
+The service queues use compile-time fixed-capacity storage. Encode drops the
+oldest PCM frame on pressure; decode/input enqueue drops packets instead of
+waiting, because waiting on the shared background thread would deadlock the
+very tasks that drain those queues. Playback-drain accounting remains unchanged,
+but queue growth no longer allocates deque nodes. `AudioTask` values are stored
+directly, and Opus encoding writes into the packet payload instead of allocating
+a second temporary output buffer.

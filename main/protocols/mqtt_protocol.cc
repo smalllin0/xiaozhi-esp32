@@ -1,7 +1,7 @@
 #include "mqtt_protocol.h"
 #include "application.h"
 #include "board.h"
-#include "settings.h"
+#include "my_nvs.h"
 
 #include <esp_log.h>
 #include <esp_random.h>
@@ -86,13 +86,13 @@ bool MqttProtocol::StartMqttClient(bool report_error) {
         mqtt_.reset();
     }
 
-    Settings settings("mqtt", false);
-    auto endpoint = settings.GetString("endpoint");
-    auto client_id = settings.GetString("client_id");
-    auto username = settings.GetString("username");
-    auto password = settings.GetString("password");
-    int keepalive_interval = settings.GetInt("keepalive", 240);
-    publish_topic_ = settings.GetString("publish_topic");
+    MyNVS settings("mqtt", NVS_READONLY);
+    auto endpoint = [&](){ std::string v = (""); settings.read("endpoint", v); return v; }();
+    auto client_id = [&](){ std::string v = (""); settings.read("client_id", v); return v; }();
+    auto username = [&](){ std::string v = (""); settings.read("username", v); return v; }();
+    auto password = [&](){ std::string v = (""); settings.read("password", v); return v; }();
+    int keepalive_interval = [&](){ int32_t v = (240); settings.read("keepalive", v); return v; }();
+    publish_topic_ = [&](){ std::string v = (""); settings.read("publish_topic", v); return v; }();
 
     if (endpoint.empty()) {
         ESP_LOGW(TAG, "MQTT endpoint is not specified");

@@ -7,10 +7,14 @@
 #include "display.h"
 #include "mcp_server.h"
 #include "mqtt_protocol.h"
-#include "settings.h"
+#include "my_nvs.h"
 #include "system_info.h"
 #include "text_glyph_payload.h"
 #include "websocket_protocol.h"
+
+// my-background v2.0.0 头文件声明了 BgLock::mux 但组件源码未提供定义，
+// 这里补上（portMUX_TYPE 静态成员），否则链接报 undefined reference。
+portMUX_TYPE BgLock::mux = portMUX_INITIALIZER_UNLOCKED;
 
 #include <driver/gpio.h>
 #include <esp_log.h>
@@ -101,8 +105,8 @@ void Application::Initialize() {
     // Load local fonts, images and speech models before starting the network. A pending
     // update must finish first: these resources can reference the partition being rewritten.
     {
-        Settings settings("assets", false);
-        if (settings.GetString("download_url").empty()) {
+        MyNVS settings("assets", NVS_READONLY);
+        if ([&](){ std::string v = (""); settings.read("download_url", v); return v; }().empty()) {
             CheckAssetsVersion();
         }
     }
@@ -197,7 +201,7 @@ void Application::Run() {
     vTaskPrioritySet(nullptr, 10);
 
     const EventBits_t ALL_EVENTS =
-        MAIN_EVENT_SCHEDULE | MAIN_EVENT_SEND_AUDIO | MAIN_EVENT_WAKE_WORD_DETECTED |
+        MAIN_EVENT_SEND_AUDIO | MAIN_EVENT_WAKE_WORD_DETECTED |
         MAIN_EVENT_VAD_CHANGE | MAIN_EVENT_CLOCK_TICK | MAIN_EVENT_ERROR |
         MAIN_EVENT_NETWORK_CONNECTED | MAIN_EVENT_NETWORK_DISCONNECTED | MAIN_EVENT_TOGGLE_CHAT |
         MAIN_EVENT_START_LISTENING | MAIN_EVENT_STOP_LISTENING | MAIN_EVENT_ACTIVATION_DONE |
@@ -283,15 +287,6 @@ void Application::Run() {
             if (GetDeviceState() == kDeviceStateListening) {
                 auto led = Board::GetInstance().GetLed();
                 led->OnStateChanged();
-            }
-        }
-
-        if (bits & MAIN_EVENT_SCHEDULE) {
-            std::unique_lock<std::mutex> lock(mutex_);
-            auto tasks = std::move(main_tasks_);
-            lock.unlock();
-            for (auto& task : tasks) {
-                task();
             }
         }
 
@@ -427,12 +422,12 @@ void Application::CheckAssetsVersion() {
         return;
     }
 
-    Settings settings("assets", true);
+    MyNVS settings("assets", NVS_READWRITE);
     // Check if there is a new assets need to be downloaded
-    std::string download_url = settings.GetString("download_url");
+    std::string download_url = [&](){ std::string v = (""); settings.read("download_url", v); return v; }();
 
     if (!download_url.empty()) {
-        settings.EraseKey("download_url");
+        settings.erase_key("download_url");
 
         char message[256];
         snprintf(message, sizeof(message), Lang::Strings::FOUND_NEW_ASSETS, download_url.c_str());
@@ -1295,12 +1290,26 @@ void Application::HandleNotificationFinished(uint32_t playback_id, bool success)
     StopNotification();
 }
 
+namespace {
+// my-background v2 的任务函数是 C 函数指针 bool(void*)，不能直接接捕获 lambda。
+// 这里用堆上 std::function 承载捕获状态，靠 free 回调释放。
+bool RunScheduledTask(void* arg) {
+    auto* fn = static_cast<std::function<void()>*>(arg);
+    (*fn)();
+    return false;  // 已完成，不重排
+}
+void FreeScheduledTask(void* arg) {
+    delete static_cast<std::function<void()>*>(arg);
+}
+}  // namespace
+
 void Application::Schedule(std::function<void()>&& callback) {
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        main_tasks_.push_back(std::move(callback));
+    auto* fn = new std::function<void()>(std::move(callback));
+    if (!MyBackground::GetInstance().Schedule("app_task", RunScheduledTask, FreeScheduledTask, fn)) {
+        // 入队失败：TaskWrapper 未构造，需自行释放，避免泄漏
+        delete fn;
+        ESP_LOGE(TAG, "Failed to schedule background task");
     }
-    xEventGroupSetBits(event_group_, MAIN_EVENT_SCHEDULE);
 }
 
 void Application::AbortSpeaking(AbortReason reason) {

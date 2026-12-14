@@ -7,7 +7,7 @@
 #include "epd_display.h"
 #include "board.h"
 #include "esp_lvgl_port.h"
-#include "settings.h"
+#include "my_nvs.h"
 
 #define TAG "EpdDisplay"
 

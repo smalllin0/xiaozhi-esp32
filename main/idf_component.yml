@@ -174,4 +174,9 @@ dependencies:
   m5stack/m5pm1: ^1.0.7
 
   cube32esp/xpowerslib: ^0.3.3
+
+  # smallin 自建组件（my-xiaozhi 分支）
   smallin/my-audio-player: ^0.6.0
+  smallin/my-background: '*'
+  smallin/my-nvs: ^1.2.0
+  smallin/my-sysinfo: ^1.0.3

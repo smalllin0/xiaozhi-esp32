@@ -13,7 +13,7 @@
 #include "jpg/image_to_jpeg.h"
 #include "lvgl_display.h"
 #include "lvgl_theme.h"
-#include "settings.h"
+#include "my_nvs.h"
 
 #define TAG "Display"
 

@@ -2,7 +2,7 @@
 #include "application.h"
 #include "board.h"
 #include "display.h"
-#include "settings.h"
+#include "my_nvs.h"
 
 #include <esp_log.h>
 #include <esp_sleep.h>
@@ -35,8 +35,8 @@ SleepTimer::~SleepTimer() {
 
 void SleepTimer::SetEnabled(bool enabled) {
     if (enabled && !enabled_) {
-        Settings settings("wifi", false);
-        if (!settings.GetBool("sleep_mode", true)) {
+        MyNVS settings("wifi", NVS_READONLY);
+        if (![&](){ bool v = (true); settings.read("sleep_mode", v); return v; }()) {
             ESP_LOGI(TAG, "Power save timer is disabled by settings");
             return;
         }

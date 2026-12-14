@@ -1,6 +1,7 @@
 #include "audio_service.h"
 #include <esp_log.h>
 #include <cstring>
+#include "my_background.h"
 
 #define RATE_CVT_CFG(_src_rate, _dest_rate, _channel)                                        \
     (esp_ae_rate_cvt_cfg_t) {                                                                \
@@ -24,6 +25,13 @@
 #endif
 
 #define TAG "AudioService"
+
+namespace {
+struct PlaySoundData {
+    AudioService* service;
+    std::string ogg;
+};
+}  // namespace
 
 AudioService::AudioService() { event_group_ = xEventGroupCreate(); }
 
@@ -132,7 +140,8 @@ void AudioService::Start() {
     esp_timer_start_periodic(audio_power_timer_, 1000000);
 
 #if CONFIG_USE_AUDIO_PROCESSOR
-    /* Start the audio input task */
+    /* The only dedicated audio task: I2S/ADC reads are realtime and must not be
+     * queued behind unrelated background jobs. */
     xTaskCreatePinnedToCore(
         [](void* arg) {
             AudioService* audio_service = (AudioService*)arg;
@@ -140,17 +149,7 @@ void AudioService::Start() {
             vTaskDelete(NULL);
         },
         "audio_input", 2048 * 3, this, 8, &audio_input_task_handle_, 0);
-
-    /* Start the audio output task */
-    xTaskCreate(
-        [](void* arg) {
-            AudioService* audio_service = (AudioService*)arg;
-            audio_service->AudioOutputTask();
-            vTaskDelete(NULL);
-        },
-        "audio_output", 2048 * 2, this, 4, &audio_output_task_handle_);
 #else
-    /* Start the audio input task */
     xTaskCreate(
         [](void* arg) {
             AudioService* audio_service = (AudioService*)arg;
@@ -158,25 +157,10 @@ void AudioService::Start() {
             vTaskDelete(NULL);
         },
         "audio_input", 2048 * 2, this, 8, &audio_input_task_handle_);
-
-    /* Start the audio output task */
-    xTaskCreate(
-        [](void* arg) {
-            AudioService* audio_service = (AudioService*)arg;
-            audio_service->AudioOutputTask();
-            vTaskDelete(NULL);
-        },
-        "audio_output", 2048, this, 4, &audio_output_task_handle_);
 #endif
 
-    /* Start the opus codec task */
-    xTaskCreate(
-        [](void* arg) {
-            AudioService* audio_service = (AudioService*)arg;
-            audio_service->OpusCodecTask();
-            vTaskDelete(NULL);
-        },
-        "opus_codec", 2048 * 12, this, 2, &opus_codec_task_handle_);
+    // Encode / decode / output are weak-realtime jobs; they are scheduled on
+    // MyBackground when data actually arrives instead of owning idle tasks.
 }
 
 void AudioService::Stop() {
@@ -332,214 +316,288 @@ void AudioService::AudioInputTask() {
     ESP_LOGW(TAG, "Audio input task stopped");
 }
 
-void AudioService::AudioOutputTask() {
+void AudioService::ScheduleEncodeTask() {
+    {
+        std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+        if (service_stopped_.load() || audio_encode_queue_.empty()) {
+            return;
+        }
+    }
+    if (encode_scheduled_.exchange(true)) {
+        return;
+    }
+    if (!MyBackground::GetInstance().Schedule("audio_enc", BgEncodeTask, nullptr, this)) {
+        encode_scheduled_.store(false);
+        ESP_LOGE(TAG, "Failed to schedule audio encode task");
+    }
+}
+
+void AudioService::ScheduleDecodeTask() {
+    {
+        std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+        if (service_stopped_.load() || audio_decode_queue_.empty()) {
+            return;
+        }
+    }
+    if (decode_scheduled_.exchange(true)) {
+        return;
+    }
+    if (!MyBackground::GetInstance().Schedule("audio_dec", BgDecodeTask, nullptr, this)) {
+        decode_scheduled_.store(false);
+        ESP_LOGE(TAG, "Failed to schedule audio decode task");
+    }
+}
+
+void AudioService::ScheduleOutputTask() {
+    {
+        std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+        if (service_stopped_.load() || audio_playback_queue_.empty()) {
+            return;
+        }
+    }
+    if (output_scheduled_.exchange(true)) {
+        return;
+    }
+    if (!MyBackground::GetInstance().Schedule("audio_out", BgOutputTask, nullptr, this)) {
+        output_scheduled_.store(false);
+        ESP_LOGE(TAG, "Failed to schedule audio output task");
+    }
+}
+
+bool AudioService::BgEncodeTask(void* arg) {
+    auto* self = static_cast<AudioService*>(arg);
+    self->encode_scheduled_.store(false);
+    if (!self->service_stopped_.load()) {
+        self->ProcessEncodeQueue();
+    }
+    return false;
+}
+
+bool AudioService::BgDecodeTask(void* arg) {
+    auto* self = static_cast<AudioService*>(arg);
+    self->decode_scheduled_.store(false);
+    if (!self->service_stopped_.load()) {
+        self->ProcessDecodeQueue();
+    }
+    return false;
+}
+
+bool AudioService::BgOutputTask(void* arg) {
+    auto* self = static_cast<AudioService*>(arg);
+    self->output_scheduled_.store(false);
+    if (!self->service_stopped_.load()) {
+        self->ProcessOutputQueue();
+    }
+    return false;
+}
+
+void AudioService::ProcessEncodeQueue() {
     while (true) {
-        std::unique_lock<std::mutex> lock(audio_queue_mutex_);
-        audio_queue_cv_.wait(
-            lock, [this]() { return !audio_playback_queue_.empty() || service_stopped_.load(); });
-        if (service_stopped_.load()) {
-            break;
+        AudioTask task;
+        {
+            std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+            if (service_stopped_.load() || audio_encode_queue_.empty()) {
+                break;
+            }
+            task = std::move(audio_encode_queue_.front());
+            audio_encode_queue_.pop_front();
+            audio_queue_cv_.notify_all();
         }
 
-        auto task = std::move(audio_playback_queue_.front());
-        audio_playback_queue_.pop_front();
-        output_in_flight_ = true;
-        audio_queue_cv_.notify_all();
-        lock.unlock();
+        auto packet = std::make_unique<AudioStreamPacket>();
+        packet->frame_duration = OPUS_FRAME_DURATION_MS;
+        packet->sample_rate = 16000;
+        packet->timestamp = task.timestamp;
+
+        if (opus_encoder_ == nullptr || task.pcm.size() != encoder_frame_size_) {
+            ESP_LOGE(TAG,
+                     "Failed to encode audio: encoder not configured or invalid frame size "
+                     "(got %u, expected %u)",
+                     task.pcm.size(), encoder_frame_size_);
+            continue;
+        }
+
+        packet->payload.resize(encoder_outbuf_size_);
+        esp_audio_enc_in_frame_t in = {
+            .buffer = (uint8_t*)(task.pcm.data()),
+            .len = (uint32_t)(encoder_frame_size_ * sizeof(int16_t)),
+        };
+        esp_audio_enc_out_frame_t out = {
+            .buffer = packet->payload.data(),
+            .len = (uint32_t)encoder_outbuf_size_,
+            .encoded_bytes = 0,
+        };
+        auto ret = esp_opus_enc_process(opus_encoder_, &in, &out);
+        if (ret != ESP_AUDIO_ERR_OK) {
+            ESP_LOGE(TAG, "Failed to encode audio, error code: %d", ret);
+            continue;
+        }
+        packet->payload.resize(out.encoded_bytes);
+
+        if (task.type == kAudioTaskTypeEncodeToSendQueue) {
+            {
+                std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+                /* Stale realtime audio is useless: drop the oldest packet instead of
+                 * stalling the background queue. */
+                if (audio_send_queue_.size() >= MAX_SEND_PACKETS_IN_QUEUE) {
+                    audio_send_queue_.pop_front();
+                }
+                audio_send_queue_.push_back(std::move(packet));
+            }
+            if (callbacks_.on_send_queue_available) {
+                callbacks_.on_send_queue_available();
+            }
+        } else if (task.type == kAudioTaskTypeEncodeToTestingQueue) {
+            bool testing_queue_full = false;
+            {
+                std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+                testing_queue_full = !audio_testing_queue_.push_back(std::move(packet));
+            }
+            if (testing_queue_full && callbacks_.on_audio_testing_queue_full) {
+                callbacks_.on_audio_testing_queue_full();
+            }
+        }
+        debug_statistics_.encode_count++;
+    }
+}
+
+void AudioService::ProcessDecodeQueue() {
+    while (true) {
+        {
+            std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+            if (service_stopped_.load() || audio_decode_queue_.empty() ||
+                audio_playback_queue_.full()) {
+                break;
+            }
+        }
+
+        std::unique_ptr<AudioStreamPacket> packet;
+        uint32_t generation = 0;
+        {
+            std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+            packet = std::move(audio_decode_queue_.front());
+            audio_decode_queue_.pop_front();
+            decode_in_flight_ = true;
+            generation = playback_generation_;
+            audio_queue_cv_.notify_all();
+        }
+
+        AudioTask task;
+        task.type = kAudioTaskTypeDecodeToPlaybackQueue;
+        task.timestamp = packet->timestamp;
+        task.playback_id = packet->playback_id;
+        task.media_position_ms = packet->media_position_ms;
+
+        SetDecodeSampleRate(packet->sample_rate, packet->frame_duration);
+        bool decoded = false;
+        if (opus_decoder_ != nullptr) {
+            task.pcm.resize(decoder_frame_size_);
+            esp_audio_dec_in_raw_t raw = {
+                .buffer = (uint8_t*)(packet->payload.data()),
+                .len = (uint32_t)(packet->payload.size()),
+                .consumed = 0,
+                .frame_recover = ESP_AUDIO_DEC_RECOVERY_NONE,
+            };
+            esp_audio_dec_out_frame_t out_frame = {
+                .buffer = (uint8_t*)(task.pcm.data()),
+                .len = (uint32_t)(task.pcm.size() * sizeof(int16_t)),
+                .decoded_size = 0,
+            };
+            esp_audio_dec_info_t dec_info = {};
+            std::lock_guard<std::mutex> decoder_lock(decoder_mutex_);
+            auto ret = esp_opus_dec_decode(opus_decoder_, &raw, &out_frame, &dec_info);
+            if (ret == ESP_AUDIO_ERR_OK) {
+                task.pcm.resize(out_frame.decoded_size / sizeof(int16_t));
+                if (decoder_sample_rate_ != codec_->output_sample_rate() &&
+                    output_resampler_ != nullptr) {
+                    uint32_t target_size = 0;
+                    esp_ae_rate_cvt_get_max_out_sample_num(output_resampler_, task.pcm.size(),
+                                                           &target_size);
+                    std::vector<int16_t> resampled(target_size);
+                    uint32_t actual_output = target_size;
+                    esp_ae_rate_cvt_process(output_resampler_, (esp_ae_sample_t)task.pcm.data(),
+                                            task.pcm.size(), (esp_ae_sample_t)resampled.data(),
+                                            &actual_output);
+                    resampled.resize(actual_output);
+                    task.pcm = std::move(resampled);
+                }
+                decoded = true;
+            } else {
+                ESP_LOGE(TAG, "Failed to decode audio after resize, error code: %d", ret);
+            }
+        } else {
+            ESP_LOGE(TAG, "Audio decoder is not configured");
+        }
+
+        bool notify_drained = false;
+        {
+            std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+            if (decoded && generation == playback_generation_ && !service_stopped_.load()) {
+                audio_playback_queue_.push_back(std::move(task));
+            }
+            decode_in_flight_ = false;
+            debug_statistics_.decode_count++;
+            notify_drained = MarkPlaybackDrainedLocked();
+            audio_queue_cv_.notify_all();
+        }
+        if (notify_drained && callbacks_.on_playback_drained) {
+            callbacks_.on_playback_drained();
+        }
+        ScheduleOutputTask();
+    }
+}
+
+void AudioService::ProcessOutputQueue() {
+    while (true) {
+        AudioTask task;
+        {
+            std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+            if (service_stopped_.load() || audio_playback_queue_.empty()) {
+                break;
+            }
+            task = std::move(audio_playback_queue_.front());
+            audio_playback_queue_.pop_front();
+            output_in_flight_ = true;
+            audio_queue_cv_.notify_all();
+        }
 
         if (!codec_->output_enabled()) {
             esp_timer_stop(audio_power_timer_);
             esp_timer_start_periodic(audio_power_timer_, AUDIO_POWER_CHECK_INTERVAL_MS * 1000);
             codec_->EnableOutput(true);
         }
-
         if (task.playback_id != 0 && callbacks_.on_playback_progress) {
             callbacks_.on_playback_progress(task.playback_id, task.media_position_ms);
         }
-
         if (output_ != nullptr) {
             output_->Write(task.pcm.data(), task.pcm.size(), AudioSource::kTts);
         } else {
             codec_->OutputData(task.pcm);
         }
-
-        /* Update the last output time */
         last_output_time_ = std::chrono::steady_clock::now();
         debug_statistics_.playback_count++;
 
         bool notify_drained = false;
-        lock.lock();
+        {
+            std::lock_guard<std::mutex> lock(audio_queue_mutex_);
 #if CONFIG_USE_SERVER_AEC
-        /* Record the timestamp for server AEC */
-        if (task.timestamp > 0) {
-            if (timestamp_queue_.full()) {
-                timestamp_queue_.pop_front();
+            if (task.timestamp > 0) {
+                if (timestamp_queue_.full()) {
+                    timestamp_queue_.pop_front();
+                }
+                timestamp_queue_.push_back(task.timestamp);
             }
-            timestamp_queue_.push_back(task.timestamp);
-        }
 #endif
-        output_in_flight_ = false;
-        notify_drained = MarkPlaybackDrainedLocked();
-        audio_queue_cv_.notify_all();
-        lock.unlock();
-
+            output_in_flight_ = false;
+            notify_drained = MarkPlaybackDrainedLocked();
+            audio_queue_cv_.notify_all();
+        }
         if (notify_drained && callbacks_.on_playback_drained) {
             callbacks_.on_playback_drained();
         }
+        // Output consumed one slot, so a previously blocked decode can continue.
+        ScheduleDecodeTask();
     }
-
-    ESP_LOGW(TAG, "Audio output task stopped");
-}
-
-void AudioService::OpusCodecTask() {
-    while (true) {
-        std::unique_lock<std::mutex> lock(audio_queue_mutex_);
-        audio_queue_cv_.wait(lock, [this]() {
-            return service_stopped_.load() || !audio_encode_queue_.empty() ||
-                   (!audio_decode_queue_.empty() &&
-                    audio_playback_queue_.size() < MAX_PLAYBACK_TASKS_IN_QUEUE);
-        });
-        if (service_stopped_.load()) {
-            break;
-        }
-
-        /* Decode the audio from decode queue */
-        if (!audio_decode_queue_.empty() &&
-            audio_playback_queue_.size() < MAX_PLAYBACK_TASKS_IN_QUEUE) {
-            auto packet = std::move(audio_decode_queue_.front());
-            audio_decode_queue_.pop_front();
-            decode_in_flight_ = true;
-            const uint32_t generation = playback_generation_;
-            audio_queue_cv_.notify_all();
-            lock.unlock();
-
-            AudioTask task;
-            task.type = kAudioTaskTypeDecodeToPlaybackQueue;
-            task.timestamp = packet->timestamp;
-            task.playback_id = packet->playback_id;
-            task.media_position_ms = packet->media_position_ms;
-
-            SetDecodeSampleRate(packet->sample_rate, packet->frame_duration);
-            bool decoded = false;
-            if (opus_decoder_ != nullptr) {
-                task.pcm.resize(decoder_frame_size_);
-                esp_audio_dec_in_raw_t raw = {
-                    .buffer = (uint8_t*)(packet->payload.data()),
-                    .len = (uint32_t)(packet->payload.size()),
-                    .consumed = 0,
-                    .frame_recover = ESP_AUDIO_DEC_RECOVERY_NONE,
-                };
-                esp_audio_dec_out_frame_t out_frame = {
-                    .buffer = (uint8_t*)(task.pcm.data()),
-                    .len = (uint32_t)(task.pcm.size() * sizeof(int16_t)),
-                    .decoded_size = 0,
-                };
-                esp_audio_dec_info_t dec_info = {};
-                std::unique_lock<std::mutex> decoder_lock(decoder_mutex_);
-                auto ret = esp_opus_dec_decode(opus_decoder_, &raw, &out_frame, &dec_info);
-                decoder_lock.unlock();
-                if (ret == ESP_AUDIO_ERR_OK) {
-                    task.pcm.resize(out_frame.decoded_size / sizeof(int16_t));
-                    if (decoder_sample_rate_ != codec_->output_sample_rate() &&
-                        output_resampler_ != nullptr) {
-                        uint32_t target_size = 0;
-                        esp_ae_rate_cvt_get_max_out_sample_num(output_resampler_, task.pcm.size(),
-                                                               &target_size);
-                        std::vector<int16_t> resampled(target_size);
-                        uint32_t actual_output = target_size;
-                        esp_ae_rate_cvt_process(output_resampler_, (esp_ae_sample_t)task.pcm.data(),
-                                                task.pcm.size(), (esp_ae_sample_t)resampled.data(),
-                                                &actual_output);
-                        resampled.resize(actual_output);
-                        task.pcm = std::move(resampled);
-                    }
-                    decoded = true;
-                } else {
-                    ESP_LOGE(TAG, "Failed to decode audio after resize, error code: %d", ret);
-                }
-            } else {
-                ESP_LOGE(TAG, "Audio decoder is not configured");
-            }
-
-            lock.lock();
-            if (decoded && generation == playback_generation_ && !service_stopped_.load()) {
-                audio_playback_queue_.push_back(std::move(task));
-            }
-            decode_in_flight_ = false;
-            debug_statistics_.decode_count++;
-            const bool notify_drained = MarkPlaybackDrainedLocked();
-            audio_queue_cv_.notify_all();
-            lock.unlock();
-            if (notify_drained && callbacks_.on_playback_drained) {
-                callbacks_.on_playback_drained();
-            }
-            lock.lock();
-        }
-        /* Encode the audio to send queue */
-        if (!audio_encode_queue_.empty()) {
-            auto task = std::move(audio_encode_queue_.front());
-            audio_encode_queue_.pop_front();
-            audio_queue_cv_.notify_all();
-            lock.unlock();
-
-            auto packet = std::make_unique<AudioStreamPacket>();
-            packet->frame_duration = OPUS_FRAME_DURATION_MS;
-            packet->sample_rate = 16000;
-            packet->timestamp = task.timestamp;
-
-            if (opus_encoder_ != nullptr && task.pcm.size() == encoder_frame_size_) {
-                packet->payload.resize(encoder_outbuf_size_);
-                esp_audio_enc_in_frame_t in = {
-                    .buffer = (uint8_t*)(task.pcm.data()),
-                    .len = (uint32_t)(encoder_frame_size_ * sizeof(int16_t)),
-                };
-                esp_audio_enc_out_frame_t out = {
-                    .buffer = packet->payload.data(),
-                    .len = (uint32_t)encoder_outbuf_size_,
-                    .encoded_bytes = 0,
-                };
-                auto ret = esp_opus_enc_process(opus_encoder_, &in, &out);
-                if (ret == ESP_AUDIO_ERR_OK) {
-                    packet->payload.resize(out.encoded_bytes);
-
-                    if (task.type == kAudioTaskTypeEncodeToSendQueue) {
-                        {
-                            std::lock_guard<std::mutex> lock2(audio_queue_mutex_);
-                            /* Never let a full send queue stall encoding: stale realtime
-                             * audio is useless to the server, so drop the oldest packet. */
-                            if (audio_send_queue_.size() >= MAX_SEND_PACKETS_IN_QUEUE) {
-                                audio_send_queue_.pop_front();
-                            }
-                            audio_send_queue_.push_back(std::move(packet));
-                        }
-                        if (callbacks_.on_send_queue_available) {
-                            callbacks_.on_send_queue_available();
-                        }
-                    } else if (task.type == kAudioTaskTypeEncodeToTestingQueue) {
-                        bool testing_queue_full = false;
-                        {
-                            std::lock_guard<std::mutex> lock2(audio_queue_mutex_);
-                            testing_queue_full = !audio_testing_queue_.push_back(std::move(packet));
-                        }
-                        if (testing_queue_full && callbacks_.on_audio_testing_queue_full) {
-                            callbacks_.on_audio_testing_queue_full();
-                        }
-                    }
-                    debug_statistics_.encode_count++;
-                } else {
-                    ESP_LOGE(TAG, "Failed to encode audio, error code: %d", ret);
-                }
-            } else {
-                ESP_LOGE(TAG,
-                         "Failed to encode audio: encoder not configured or invalid frame size "
-                         "(got %u, expected %u)",
-                         task.pcm.size(), encoder_frame_size_);
-            }
-            lock.lock();
-        }
-    }
-
-    ESP_LOGW(TAG, "Opus codec task stopped");
 }
 
 void AudioService::SetDecodeSampleRate(int sample_rate, int frame_duration) {
@@ -617,27 +675,22 @@ void AudioService::PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t
                      (unsigned long)dropped_total);
         }
     }
+
+    ScheduleEncodeTask();
 }
 
 bool AudioService::PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> packet, bool wait) {
-    std::unique_lock<std::mutex> lock(audio_queue_mutex_);
-    const uint32_t generation = playback_generation_;
-    if (audio_decode_queue_.size() >= MAX_DECODE_PACKETS_IN_QUEUE) {
-        if (wait) {
-            audio_queue_cv_.wait(lock, [this, generation]() {
-                return service_stopped_.load() || generation != playback_generation_ ||
-                       audio_decode_queue_.size() < MAX_DECODE_PACKETS_IN_QUEUE;
-            });
-        } else {
+    (void)wait;  // Never block: decode/output also run on the shared background task.
+    {
+        std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+        if (service_stopped_.load() || audio_decode_queue_.full()) {
             return false;
         }
+        playback_drained_notified_ = false;
+        audio_decode_queue_.push_back(std::move(packet));
+        audio_queue_cv_.notify_all();
     }
-    if (service_stopped_.load() || generation != playback_generation_) {
-        return false;
-    }
-    playback_drained_notified_ = false;
-    audio_decode_queue_.push_back(std::move(packet));
-    audio_queue_cv_.notify_all();
+    ScheduleDecodeTask();
     return true;
 }
 
@@ -789,6 +842,7 @@ void AudioService::EnableAudioTesting(bool enable) {
         }
         audio_queue_cv_.notify_all();
     }
+    ScheduleDecodeTask();
 }
 
 void AudioService::EnableDeviceAec(bool enable) {
@@ -820,6 +874,28 @@ void AudioService::NotifyOutputActive() {
 }
 
 void AudioService::PlaySound(const std::string_view& ogg) {
+    // Copy the view: the source (often a string literal table or a protocol
+    // buffer) may disappear before the background task runs.
+    auto* data = new PlaySoundData{this, std::string(ogg)};
+    if (!MyBackground::GetInstance().Schedule("ogg_play", BgPlaySoundTask, BgPlaySoundFree, data)) {
+        delete data;
+        ESP_LOGE(TAG, "Failed to schedule OGG playback");
+    }
+}
+
+bool AudioService::BgPlaySoundTask(void* arg) {
+    auto* data = static_cast<PlaySoundData*>(arg);
+    data->service->DemuxAndQueueSound(data->ogg);
+    return false;
+}
+
+void AudioService::BgPlaySoundFree(void* arg) { delete static_cast<PlaySoundData*>(arg); }
+
+void AudioService::DemuxAndQueueSound(const std::string& ogg) {
+    if (service_stopped_.load() || codec_ == nullptr) {
+        return;
+    }
+
     const bool was_enabled = codec_->output_enabled();
     if (output_ != nullptr) {
         output_->SetOutputEnabled(true);
@@ -831,21 +907,25 @@ void AudioService::PlaySound(const std::string_view& ogg) {
         esp_timer_start_periodic(audio_power_timer_, AUDIO_POWER_CHECK_INTERVAL_MS * 1000);
     }
 
-    const auto* buf = reinterpret_cast<const uint8_t*>(ogg.data());
-    size_t size = ogg.size();
-
     auto demuxer = std::make_unique<OggDemuxer>();
     demuxer->OnPacket(
         [this](const uint8_t* data, int sample_rate, int frame_duration_ms, size_t size) {
+            if (service_stopped_.load()) {
+                return;
+            }
             auto packet = std::make_unique<AudioStreamPacket>();
             packet->sample_rate = sample_rate;
             packet->frame_duration = frame_duration_ms;
             packet->payload.resize(size);
             std::memcpy(packet->payload.data(), data, size);
-            PushPacketToDecodeQueue(std::move(packet), true);
+            // wait=true would block the shared background thread behind decode
+            // tasks that are queued on that same thread. Drop on pressure.
+            if (!PushPacketToDecodeQueue(std::move(packet), false)) {
+                ESP_LOGW(TAG, "Dropping OGG packet: decode queue full");
+            }
         });
     demuxer->Reset();
-    demuxer->Process(buf, size);
+    demuxer->Process(reinterpret_cast<const uint8_t*>(ogg.data()), ogg.size());
 }
 
 bool AudioService::IsIdle() {

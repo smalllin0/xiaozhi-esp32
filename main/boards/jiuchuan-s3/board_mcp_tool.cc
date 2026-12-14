@@ -12,7 +12,7 @@
 #include "sd_audio_player.h"
 #include "sd_card.h"
 #include "sd_music_index.h"
-#include "settings.h"
+#include "my_nvs.h"
 #include "backlight.h"
 #include "esp_lcd_panel_ops.h"
  #include "esp_check.h"
@@ -302,8 +302,8 @@ void BoardMcpTool::Initialize()
     ESP_LOGI(TAG, "Board MCP tools registered");
 
     // 回读 NVS 中上次的屏状态并恢复一次（Initialize 在 panel 创建后调用，可直接使用）
-    Settings settings("display", false);
-    const bool screen_on = settings.GetBool(kScreenStateKey, true);
+    MyNVS settings("display", NVS_READONLY);
+    const bool screen_on = [&](){ bool v = (true); settings.read(kScreenStateKey, v); return v; }();
     esp_err_t ret = ApplyScreenState(screen_on);
     if (ret != ESP_OK) {
         ESP_LOGW(TAG, "Restore screen state failed: %s", esp_err_to_name(ret));
@@ -664,8 +664,8 @@ ToolResult BoardMcpTool::HandleScreenControl(const PropertyList& properties)
     }
 
     // 屏状态持久化到 NVS，供开机恢复使用
-    Settings settings("display", true);
-    settings.SetBool(kScreenStateKey, cmd);
+    MyNVS settings("display", NVS_READWRITE);
+    settings.write(kScreenStateKey, cmd);
 
     CJsonUniquePtr result(cJSON_CreateObject());
     if (result == nullptr) {

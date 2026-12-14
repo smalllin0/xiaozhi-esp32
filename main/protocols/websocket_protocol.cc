@@ -1,7 +1,7 @@
 #include "websocket_protocol.h"
 #include "application.h"
 #include "board.h"
-#include "settings.h"
+#include "my_nvs.h"
 #include "system_info.h"
 
 #include <esp_log.h>
@@ -77,10 +77,10 @@ void WebsocketProtocol::CloseAudioChannel(bool send_goodbye) {
 }
 
 bool WebsocketProtocol::OpenAudioChannel() {
-    Settings settings("websocket", false);
-    std::string url = settings.GetString("url");
-    std::string token = settings.GetString("token");
-    int version = settings.GetInt("version");
+    MyNVS settings("websocket", NVS_READONLY);
+    std::string url = [&](){ std::string v = (""); settings.read("url", v); return v; }();
+    std::string token = [&](){ std::string v = (""); settings.read("token", v); return v; }();
+    int version = [&](){ int32_t v = (0); settings.read("version", v); return v; }();
     if (version != 0) {
         version_ = version;
     }

@@ -1,5 +1,5 @@
 #include "backlight.h"
-#include "settings.h"
+#include "my_nvs.h"
 
 #include <esp_log.h>
 #include <driver/ledc.h>
@@ -31,8 +31,8 @@ Backlight::~Backlight() {
 
 void Backlight::RestoreBrightness() {
     // Load brightness from settings
-    Settings settings("display");  
-    int saved_brightness = settings.GetInt("brightness", 75);
+    MyNVS settings("display", NVS_READONLY);  
+    int saved_brightness = [&](){ int32_t v = (75); settings.read("brightness", v); return v; }();
     
     // 检查亮度值是否为0或过小，设置默认值
     if (saved_brightness <= 0) {
@@ -53,8 +53,8 @@ void Backlight::SetBrightness(uint8_t brightness, bool permanent) {
     }
 
     if (permanent) {
-        Settings settings("display", true);
-        settings.SetInt("brightness", brightness);
+        MyNVS settings("display", NVS_READWRITE);
+        settings.write("brightness", brightness);
     }
 
     target_brightness_ = brightness;

@@ -41,7 +41,6 @@ private:
     std::string displayed_text_;
     SubtitleCallback subtitle_callback_;
     FinishedCallback finished_callback_;
-    TaskHandle_t task_handle_ = nullptr;
     uint32_t playback_id_ = 0;
     uint32_t last_playback_position_ms_ = 0;
     uint32_t underrun_count_ = 0;
@@ -54,7 +53,7 @@ private:
     bool playback_drained_ = false;
     bool completion_reported_ = false;
 
-    static void WorkerEntry(void* arg);
+    static bool WorkerEntry(void* arg);
     void WorkerTask();
     bool IsCancelled(uint32_t playback_id) const;
     FinishedCallback CompleteLocked(uint32_t& playback_id);

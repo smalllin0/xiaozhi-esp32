@@ -1,7 +1,7 @@
 #include "board.h"
 #include "assets/lang_config.h"
 #include "display/display.h"
-#include "settings.h"
+#include "my_nvs.h"
 #include "system_info.h"
 
 #include <esp_chip_info.h>
@@ -12,11 +12,11 @@
 #define TAG "Board"
 
 Board::Board() {
-    Settings settings("board", true);
-    uuid_ = settings.GetString("uuid");
+    MyNVS settings("board", NVS_READWRITE);
+    uuid_ = [&](){ std::string v = (""); settings.read("uuid", v); return v; }();
     if (uuid_.empty()) {
         uuid_ = GenerateUuid();
-        settings.SetString("uuid", uuid_);
+        settings.write("uuid", uuid_);
     }
     ESP_LOGI(TAG, "UUID=%s SKU=%s", uuid_.c_str(), BOARD_NAME);
 }
