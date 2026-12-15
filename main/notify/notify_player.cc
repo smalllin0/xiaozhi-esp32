@@ -8,8 +8,6 @@
 #include <esp_log.h>
 
 #include "board.h"
-#include "http.h"
-#include "my_background.h"
 #include "ogg_demuxer.h"
 
 namespace {
@@ -61,8 +59,10 @@ bool NotifyPlayer::Start(std::string audio_url, std::vector<NotifySubtitle> subt
         completion_reported_ = false;
     }
 
-    if (!MyBackground::GetInstance().Schedule("notify", WorkerEntry, nullptr, this)) {
-        ESP_LOGE(TAG, "Failed to schedule notification HTTP task");
+    // 下载/Ogg 解封要阻塞读 HTTP；网络层的收发回调跑在 MyBackground 上，
+    // 这里必须独占一个任务，否则会等自己。6144 与拆 bg 之前的配置一致。
+    if (xTaskCreate(WorkerEntry, "notify_http", 6144, this, 2, &task_handle_) != pdPASS) {
+        ESP_LOGE(TAG, "Failed to create notification HTTP task");
         std::lock_guard<std::mutex> lock(mutex_);
         active_ = false;
         worker_running_ = false;
@@ -161,10 +161,10 @@ void NotifyPlayer::OnPlaybackDrained() {
     }
 }
 
-bool NotifyPlayer::WorkerEntry(void* arg) {
+void NotifyPlayer::WorkerEntry(void* arg) {
     auto* player = static_cast<NotifyPlayer*>(arg);
     player->WorkerTask();
-    return false;
+    vTaskDelete(nullptr);
 }
 
 void NotifyPlayer::WorkerTask() {

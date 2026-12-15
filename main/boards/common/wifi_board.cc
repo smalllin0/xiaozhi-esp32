@@ -1,34 +1,47 @@
 #include "wifi_board.h"
-#include "portal_settings.h"
 
 #include "display.h"
 #include "application.h"
+#include "my_wifi.h"
+#include "net/wifi_network.h"
 #include "system_info.h"
-#include "my_nvs.h"
 #include "assets/lang_config.h"
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
-#include <esp_network.h>
 #include <esp_log.h>
 #include <esp_mac.h>
-#include <utility>
+#include <esp_wifi.h>
+
+#include <cstdio>
 
 #include <material_symbols.h>
-#include <wifi_manager.h>
-#include <wifi_station.h>
-#include <ssid_manager.h>
-#ifdef CONFIG_USE_ESP_BLUFI_WIFI_PROVISIONING
-#include "blufi.h"
-#endif
 
 static const char *TAG = "WifiBoard";
 
 // Connection timeout in seconds
 static constexpr int CONNECT_TIMEOUT_SEC = 60;
+// MyWifi 没有断开回调，轮询合成事件
+static constexpr int STATE_POLL_INTERVAL_US = 1000 * 1000;
+// 配网页地址：MyWifi 固定 AP 网关 192.168.4.1
+static constexpr const char* kPortalUrl = "http://192.168.4.1/";
+
+namespace {
+/// @brief 与 MyWifi::SetApSsid 相同的生成规则：前缀 + SoftAP MAC 后两字节
+std::string MakeApSsid(const char* prefix) {
+    uint8_t mac[6] = {};
+    if (esp_read_mac(mac, ESP_MAC_WIFI_SOFTAP) != ESP_OK) {
+        return std::string(prefix);
+    }
+    char ssid[32] = {};
+    snprintf(ssid, sizeof(ssid), "%s-%02X%02X", prefix, mac[4], mac[5]);
+    return ssid;
+}
+}  // namespace
 
 WifiBoard::WifiBoard() {
-    // Create connection timeout timer
+    ap_ssid_ = MakeApSsid("Xiaozhi");
+
     esp_timer_create_args_t timer_args = {
         .callback = OnWifiConnectTimeout,
         .arg = this,
@@ -37,12 +50,27 @@ WifiBoard::WifiBoard() {
         .skip_unhandled_events = true
     };
     esp_timer_create(&timer_args, &connect_timer_);
+
+    esp_timer_create_args_t poll_args = {
+        .callback = OnStatePoll,
+        .arg = this,
+        .dispatch_method = ESP_TIMER_TASK,
+        .name = "wifi_state_poll",
+        .skip_unhandled_events = true
+    };
+    if (esp_timer_create(&poll_args, &state_timer_) != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to create WiFi state poll timer");
+    }
 }
 
 WifiBoard::~WifiBoard() {
     if (connect_timer_) {
         esp_timer_stop(connect_timer_);
         esp_timer_delete(connect_timer_);
+    }
+    if (state_timer_) {
+        esp_timer_stop(state_timer_);
+        esp_timer_delete(state_timer_);
     }
 }
 
@@ -51,83 +79,50 @@ std::string WifiBoard::GetBoardType() {
 }
 
 void WifiBoard::StartNetwork() {
-    auto& wifi_manager = WifiManager::GetInstance();
-
-    // Initialize WiFi manager
-    WifiManagerConfig config;
-    config.ssid_prefix = "Xiaozhi";
-    config.language = Lang::CODE;
-    config.advanced_groups = MakeXiaozhiPortalSettings();
-
-    // Set a DHCP hostname so the router shows a friendly name instead of "espressif".
-    // Uses the same "<prefix>-<last 2 MAC bytes>" scheme as the config AP SSID.
-    uint8_t mac[6];
-    if (esp_read_mac(mac, ESP_MAC_WIFI_STA) == ESP_OK) {
-        char hostname[32];
-        snprintf(hostname, sizeof(hostname), "%s-%02X%02X", config.ssid_prefix.c_str(), mac[4], mac[5]);
-        config.station_hostname = hostname;
-    }
-    wifi_manager.Initialize(config);
-
-    // Set unified event callback - forward to NetworkEvent with SSID data
-    wifi_manager.SetEventCallback([this](WifiEvent event, const std::string& data) {
-        switch (event) {
-            case WifiEvent::Scanning:
-                OnNetworkEvent(NetworkEvent::Scanning);
-                break;
-            case WifiEvent::Connecting:
-                OnNetworkEvent(NetworkEvent::Connecting, data);
-                break;
-            case WifiEvent::Connected:
-                OnNetworkEvent(NetworkEvent::Connected, data);
-                break;
-            case WifiEvent::Disconnected:
-                OnNetworkEvent(NetworkEvent::Disconnected);
-                break;
-            case WifiEvent::ConfigModeEnter:
-                OnNetworkEvent(NetworkEvent::WifiConfigModeEnter);
-                break;
-            case WifiEvent::ConfigModeExit:
-                OnNetworkEvent(NetworkEvent::WifiConfigModeExit);
-                break;
-        }
+    auto& wifi = MyWifi::GetInstance();
+    wifi.SetApSsid("Xiaozhi");
+    wifi.OnScanBegin([this]() { OnNetworkEvent(NetworkEvent::Scanning); });
+    wifi.OnConnect([this](const std::string& ssid) {
+        OnNetworkEvent(NetworkEvent::Connecting, ssid);
+    });
+    wifi.OnConnected([this](const std::string& ssid) {
+        OnNetworkEvent(NetworkEvent::Connected, ssid);
     });
 
-    // Try to connect or enter config mode
+    // 协议栈 / STA / 扫描定时器都在 Start() 里起来；之后由 MyWifi 自己
+    // 按保存的凭据扫描、连接、断线重试。
+    wifi.Start();
+
+    if (state_timer_ != nullptr) {
+        esp_timer_start_periodic(state_timer_, STATE_POLL_INTERVAL_US);
+    }
+
     TryWifiConnect();
 }
 
 void WifiBoard::TryWifiConnect() {
-    auto& ssid_manager = SsidManager::GetInstance();
-    bool have_ssid = !ssid_manager.GetSsidList().empty();
-
-    if (have_ssid) {
-        // Start connection attempt with timeout
-        ESP_LOGI(TAG, "Starting WiFi connection attempt");
-        esp_timer_start_once(connect_timer_, CONNECT_TIMEOUT_SEC * 1000000ULL);
-        WifiManager::GetInstance().StartStation();
-    } else {
+    auto& wifi = MyWifi::GetInstance();
+    if (wifi.GetSaveAuthCount() == 0) {
         // No SSID configured, enter config mode
         // Wait for the board version to be shown
         vTaskDelay(pdMS_TO_TICKS(1500));
         StartWifiConfigMode();
+        return;
     }
+
+    ESP_LOGI(TAG, "Starting WiFi connection attempt");
+    esp_timer_start_once(connect_timer_, CONNECT_TIMEOUT_SEC * 1000000ULL);
 }
 
 void WifiBoard::OnNetworkEvent(NetworkEvent event, const std::string& data) {
     switch (event) {
         case NetworkEvent::Connected:
-            // Stop timeout timer
             esp_timer_stop(connect_timer_);
-#ifdef CONFIG_USE_ESP_BLUFI_WIFI_PROVISIONING
-            // make sure blufi resources has been released
-            Blufi::GetInstance().deinit();
-#endif
             in_config_mode_ = false;
             ESP_LOGI(TAG, "Connected to WiFi: %s", data.c_str());
             break;
         case NetworkEvent::Scanning:
-            ESP_LOGI(TAG, "WiFi scanning");
+            ESP_LOGD(TAG, "WiFi scanning");
             break;
         case NetworkEvent::Connecting:
             ESP_LOGI(TAG, "WiFi connecting to %s", data.c_str());
@@ -142,14 +137,12 @@ void WifiBoard::OnNetworkEvent(NetworkEvent event, const std::string& data) {
         case NetworkEvent::WifiConfigModeExit:
             ESP_LOGI(TAG, "WiFi config mode exited");
             in_config_mode_ = false;
-            // Try to connect with the new credentials
             TryWifiConnect();
             break;
         default:
             break;
     }
 
-    // Notify external callback if set
     if (network_event_callback_) {
         network_event_callback_(event, data);
     }
@@ -159,37 +152,66 @@ void WifiBoard::SetNetworkEventCallback(NetworkEventCallback callback) {
     network_event_callback_ = std::move(callback);
 }
 
+void WifiBoard::OnStatePoll(void* arg) {
+    auto* board = static_cast<WifiBoard*>(arg);
+    auto& wifi = MyWifi::GetInstance();
+    const bool connected = wifi.IsConnected();
+    if (connected == board->connected_reported_) {
+        return;
+    }
+
+    board->connected_reported_ = connected;
+    if (connected) {
+        board->OnNetworkEvent(NetworkEvent::Connected, wifi.GetSsid());
+    } else {
+        board->OnNetworkEvent(NetworkEvent::Disconnected);
+    }
+}
+
 void WifiBoard::OnWifiConnectTimeout(void* arg) {
     auto* board = static_cast<WifiBoard*>(arg);
+    if (board->connected_reported_) {
+        return;
+    }
     ESP_LOGW(TAG, "WiFi connection timeout, entering config mode");
-
-    WifiManager::GetInstance().StopStation();
     board->StartWifiConfigMode();
 }
 
 void WifiBoard::StartWifiConfigMode() {
+    if (in_config_mode_ && portal_started_) {
+        return;
+    }
     in_config_mode_ = true;
     // Transition to wifi configuring state
     Application::GetInstance().SetDeviceState(kDeviceStateWifiConfiguring);
-#ifdef CONFIG_USE_HOTSPOT_WIFI_PROVISIONING
-    auto& wifi_manager = WifiManager::GetInstance();
 
-    wifi_manager.StartConfigAp();
+    if (!portal_started_) {
+        portal_started_ = true;
+        if (xTaskCreate(PortalTask, "wifi_portal", 4096, this, 3, nullptr) != pdPASS) {
+            ESP_LOGE(TAG, "Failed to start WiFi config portal task");
+            portal_started_ = false;
+            return;
+        }
+    }
 
     // Show config prompt after a short delay
-    Application::GetInstance().Schedule([&wifi_manager]() {
+    Application::GetInstance().Schedule([board = this]() {
         std::string hint = Lang::Strings::CONNECT_TO_HOTSPOT;
-        hint += wifi_manager.GetApSsid();
+        hint += board->ap_ssid_;
         hint += Lang::Strings::ACCESS_VIA_BROWSER;
-        hint += wifi_manager.GetApWebUrl();
+        hint += kPortalUrl;
 
-        Application::GetInstance().Alert(Lang::Strings::WIFI_CONFIG_MODE, hint.c_str(), "gear", Lang::Sounds::OGG_WIFICONFIG);
+        Application::GetInstance().Alert(Lang::Strings::WIFI_CONFIG_MODE, hint.c_str(), "gear",
+                                        Lang::Sounds::OGG_WIFICONFIG);
     });
-#elif CONFIG_USE_ESP_BLUFI_WIFI_PROVISIONING
-    auto &blufi = Blufi::GetInstance();
-    // initialize esp-blufi protocol
-    blufi.init();
-#endif
+}
+
+void WifiBoard::PortalTask(void* arg) {
+    (void)arg;
+    ESP_LOGI(TAG, "Starting WiFi config portal");
+    // 常驻循环：AP + DHCP(option 6/114) + 本地 DNS 劫持 + 配置页
+    MyWifi::GetInstance().EnterConfigMode();
+    vTaskDelete(nullptr);
 }
 
 void WifiBoard::EnterWifiConfigMode() {
@@ -204,21 +226,12 @@ void WifiBoard::EnterWifiConfigMode() {
         // Reset protocol (close audio channel, reset protocol)
         Application::GetInstance().ResetProtocol();
 
-        xTaskCreate([](void* arg) {
-            auto* board = static_cast<WifiBoard*>(arg);
-
+        Application::GetInstance().Schedule([board = this]() {
             // Wait for 1 second to allow speaking to finish gracefully
             vTaskDelay(pdMS_TO_TICKS(1000));
-
-            // Stop any ongoing connection attempt
             esp_timer_stop(board->connect_timer_);
-            WifiManager::GetInstance().StopStation();
-
-            // Enter config mode
             board->StartWifiConfigMode();
-
-            vTaskDelete(NULL);
-        }, "wifi_cfg_delay", 4096, this, 2, NULL);
+        });
         return;
     }
 
@@ -227,26 +240,22 @@ void WifiBoard::EnterWifiConfigMode() {
         return;
     }
 
-    // Stop any ongoing connection attempt
     esp_timer_stop(connect_timer_);
-    WifiManager::GetInstance().StopStation();
-
     StartWifiConfigMode();
 }
 
 bool WifiBoard::IsInWifiConfigMode() const {
-    return WifiManager::GetInstance().IsConfigMode();
+    return in_config_mode_;
 }
 
 NetworkInterface* WifiBoard::GetNetwork() {
-    static EspNetwork network;
-    return &network;
+    return &WifiNetwork::GetInstance();
 }
 
 const char* WifiBoard::GetNetworkStateIcon() {
-    auto& wifi = WifiManager::GetInstance();
+    auto& wifi = MyWifi::GetInstance();
 
-    if (wifi.IsConfigMode()) {
+    if (in_config_mode_) {
         return MATERIAL_SYMBOLS_WIFI;
     }
     if (!wifi.IsConnected()) {
@@ -263,12 +272,12 @@ const char* WifiBoard::GetNetworkStateIcon() {
 }
 
 std::string WifiBoard::GetBoardJson() {
-    auto& wifi = WifiManager::GetInstance();
+    auto& wifi = MyWifi::GetInstance();
     std::string json = R"({"type":")" + std::string(BOARD_TYPE) + R"(",)";
     json += R"("name":")" + std::string(BOARD_NAME) + R"(",)";
     json += R"("manufacturer":")" + std::string(BOARD_MANUFACTURER) + R"(",)";
 
-    if (!wifi.IsConfigMode()) {
+    if (!in_config_mode_) {
         json += R"("ssid":")" + wifi.GetSsid() + R"(",)";
         json += R"("rssi":)" + std::to_string(wifi.GetRssi()) + R"(,)";
         json += R"("channel":)" + std::to_string(wifi.GetChannel()) + R"(,)";
@@ -280,20 +289,8 @@ std::string WifiBoard::GetBoardJson() {
 }
 
 void WifiBoard::SetPowerSaveLevel(PowerSaveLevel level) {
-    WifiPowerSaveLevel wifi_level;
-    switch (level) {
-        case PowerSaveLevel::LOW_POWER:
-            wifi_level = WifiPowerSaveLevel::LOW_POWER;
-            break;
-        case PowerSaveLevel::BALANCED:
-            wifi_level = WifiPowerSaveLevel::BALANCED;
-            break;
-        case PowerSaveLevel::PERFORMANCE:
-        default:
-            wifi_level = WifiPowerSaveLevel::PERFORMANCE;
-            break;
-    }
-    WifiManager::GetInstance().SetPowerSaveLevel(wifi_level);
+    // my-wifi 只暴露开/关两档：低功耗开 modem sleep，其余保持全速
+    MyWifi::GetInstance().SetPowerSaveMode(level == PowerSaveLevel::LOW_POWER);
 }
 
 std::string WifiBoard::GetDeviceStatusJson() {
@@ -330,7 +327,7 @@ std::string WifiBoard::GetDeviceStatusJson() {
     }
 
     // Network
-    auto& wifi = WifiManager::GetInstance();
+    auto& wifi = MyWifi::GetInstance();
     auto network = cJSON_CreateObject();
     cJSON_AddStringToObject(network, "type", "wifi");
     cJSON_AddStringToObject(network, "ssid", wifi.GetSsid().c_str());

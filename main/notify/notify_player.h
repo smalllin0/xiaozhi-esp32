@@ -53,7 +53,9 @@ private:
     bool playback_drained_ = false;
     bool completion_reported_ = false;
 
-    static bool WorkerEntry(void* arg);
+    TaskHandle_t task_handle_ = nullptr;
+
+    static void WorkerEntry(void* arg);
     void WorkerTask();
     bool IsCancelled(uint32_t playback_id) const;
     FinishedCallback CompleteLocked(uint32_t& playback_id);

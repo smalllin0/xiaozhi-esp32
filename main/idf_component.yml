@@ -1,182 +1,82 @@
 ## IDF Component Manager Manifest File
+## simple-xiaozhi: 只保留 jiuchuan-s3 与 xmini C3 / C3 V3 实际用到的组件。
+##
+## 网络层全部改用 smallin 自建组件（my-wifi / my-tls / my-asynctcp /
+## my-asyncwebserver / my-mqtt / my-asyncudp），不再依赖 78/esp-ml307 的
+## AT 模组实现与 78/esp-wifi-connect 的配网栈。
+##
+## 这些组件的最新版（my-tls 0.4.0 多域名、my-mqtt 0.3.0、my-asynctcp 1.7.1、
+## my-background 2.1.1 …）registry 包已同步，可直接从仓库拉；只有个别组件
+## registry 版本不够或有编译错误，才用 override_path 指向本地 ComponentsDev
+## 源码库（见下方注释，条件满足后删掉 override_path 即可切回 registry）。
 dependencies:
-  espressif/ip101:
-    version: ^1.1.0
-    rules:
-    - if: target in [esp32p4]
-  waveshare/esp_lcd_sh8601: 1.0.2
-  espressif/esp_lcd_co5300: ^2.1.0
-  espressif/esp_lcd_ili9341: ^2.1.0
-  espressif/esp_lcd_gc9a01: ~2.0.4
-  espressif/esp_lcd_st77916: ^2.0.2
-  espressif/esp_lcd_axs15231b: ^2.1.0
-
-  espressif/esp_lcd_st7701:
-    version: ^2.0.2~2
-    rules:
-    - if: target in [esp32s3, esp32p4]
-  espressif/esp_lcd_st7796:
-    version: ~1.4.0
-    rules:
-    - if: target in [esp32, esp32s2, esp32s3, esp32p4]
-  espressif/esp_lcd_spd2010: ^2.0.0~1
-  espressif/esp_io_expander_tca9554: ~2.0.3
-  waveshare/custom_io_expander_ch32v003: ^2.0.0
-  espressif/esp_lcd_panel_io_additions: ^1.0.1~1
-  78/esp_lcd_nv3023: ==1.0.1
-  78/esp-wifi-connect: ~4.0.0
-  # Stay below the P4 rev>=3.0 CMake gate until rev-1.x boards are retired.
-  espressif/esp_audio_effects: ~1.3.0
-  espressif/esp_audio_codec: ~2.5.0
-  78/esp-ml307: ~3.8.3
-  78/uart-uhci:
-    version: ^0.4.1
-    rules:
-    - if: target not in [esp32]
-  78/uart-eth-modem:
-    version: ~0.7.1
-    rules:
-    - if: target not in [esp32]
+  # 字体与资源（assets.cc 依赖 cbin_font.h / noto_font_bundle.h）
   78/xiaozhi-fonts: ~2.0.0
-  espressif/led_strip: ~3.0.3
+
+  # 音频：Opus 编解码 + 音频效果 + 板载 codec（ES8311）
+  espressif/esp_audio_codec: ~2.5.0
+  espressif/esp_audio_effects: ~1.3.0
   espressif/esp_codec_dev: ~1.6.2
   espressif/esp-sr: ==2.4.7
-  espressif/button: ~4.2.1
-  espressif/knob: ^1.1.0
-  esphome/esp-hub75:
-    version: ^0.3.6
-    rules:
-    - if: target in [esp32p4, esp32s3]
-  espressif/esp32-camera:
-    version: ^2.1.7
-    rules:
-    - if: target in [esp32s3]
-  espressif/esp_video:
-    version: ^2.4.1
-    rules:
-    - if: target in [esp32c5, esp32p4, esp32s3, esp32s31]
-    matches:
-    # esp_video 2.6.x requires esp_ipa 2.5.x with pre-v3 P4 libraries.
-    - if: target == esp32p4
-      version: ^2.6.0
-    - if: target in [esp32s3, esp32s31]
-    - if: target == esp32c5 && $CONFIG{BOARD_TYPE_WAVESHARE_ESP32_C5_TOUCH_LCD_3_5} == True
-      version: ^2.5.0
 
-  espressif/esp_image_effects:
-    version: ^1.1.0
-    rules:
-    - if: target not in [esp32]
-  espressif/esp_lcd_st77922: ^2.0.2
-  espressif/esp_lcd_touch_ft5x06: ^1.1.1
-  espressif/esp_lcd_touch_gt911: ^1.2.1
-  espressif/esp_lcd_touch_gt1151: ^1.1.1
-  waveshare/esp_lcd_touch_cst9217: ^1.0.3
-  espressif/esp_lcd_touch_cst9220:
-    version: ^0.1
-    rules:
-    - if: target in [esp32s31]
-  espressif/esp_lcd_touch_cst816s: ^1.1.2
-  waveshare/esp_lcd_touch_cst3530:
-    version: ^1.0.0
-    rules:
-    # Nest OR expressions so Component Manager also evaluates the C6 branch.
-    - if: target in [esp32p4] || ((target == esp32c5 && $CONFIG{BOARD_TYPE_WAVESHARE_ESP32_C5_TOUCH_LCD_2_8} == True) || (target == esp32c6 && $CONFIG{BOARD_TYPE_WAVESHARE_ESP32_C6_TOUCH_LCD_2_8} == True))
+  # 显示：LVGL + 显示端口 + 图片解码
   lvgl/lvgl: ~9.5.0
   esp_lvgl_port: ~2.9.0
-  espressif/esp_io_expander_tca95xx_16bit: ^2.0.2
-  espressif2022/image_player: ^1.1.1
-  espressif2022/esp_emote_expression: ^1.0.2
-  espressif/esp_mmap_assets: ^1.4.0
-  txp666/otto-emoji-gif-component:
-    version: ^1.4.0
-    rules:
-    - if: target in [esp32s3]
-  espressif/adc_battery_estimation: ^0.2.2
   espressif/esp_new_jpeg: ^1.0.2
+  espressif/esp_image_effects: ^1.1.0
 
-  # SenseCAP Watcher Board
-  wvirgil123/sscma_client:
-    version: ~1.0.4
-    rules:
-    - if: target in [esp32s3]
+  # 板级外设：按键、灯带、电池检测
+  espressif/button: ~4.2.1
+  espressif/led_strip: ~3.0.3
+  espressif/adc_battery_estimation: ^0.2.2
 
-  tny-robotics/sh1106-esp-idf: ^1.0.1
-  espressif/esp_lcd_jd9365:
-    version: '*'
-    rules:
-    - if: target in [esp32p4]
-  waveshare/esp_lcd_hx8394:
-    version: '*'
-    rules:
-    - if: target in [esp32p4]
-  waveshare/esp_lcd_st7703:
-    version: '*'
-    rules:
-    - if: target in [esp32p4]
-  espressif/esp_lcd_ili9881c:
-    version: ^1.1.0
-    rules:
-    - if: target in [esp32p4]
-  espressif/esp_lcd_ek79007:
-    version: ^2.0.2~1
-    rules:
-    - if: target in [esp32p4]
-  espressif/esp_hosted:
-    version: ^2.12.11
-    rules:
-    - if: target in [esp32h2, esp32p4]
-  espressif/esp_wifi_remote:
-    version: ^1.6.4
-    rules:
-    - if: target in [esp32p4]
-  espfriends/servo_dog_ctrl:
-    version: ^0.2.0
-    rules:
-    - if: target in [esp32c3]
+  # ---- smallin 自建组件 ----
+  # 能从组件仓库拉的一律走仓库（组件名 smallin__xxx）。
+  smallin/my-audio-player: ^0.6.0
+  smallin/my-nvs: ^1.2.0
+  smallin/my-dns: ^0.1.0
+  smallin/my-asyncwebserver: ^2.0.3
+  smallin/my-asyncudp: ^1.2.0
+  # override 组件的传递依赖不会被自动解析：下面 4 个 override 组件用到了
+  # my-linklist / reflect_cpp，所以在这里显式钉死（均从仓库拉）。
+  smallin/my-linklist: ^1.4.0
+  espp/reflect_cpp: '>=1.4.8'
 
-  espressif/bmi270_sensor:
-    version: ^0.1.2
-    rules:
-    - if: target in [esp32s3, esp32c5]
-
-  espressif/touch_slider_sensor:
-    version: ^0.2.0~1
-    rules:
-    # The conditions specified in 'rules' with 'if' are combined with 'and'
-    - if: target in [esp32s3]
-    - if: idf_version < 6.0.0
-
-  espressif/touch_button_sensor:
-    version: ^0.2.2~1
-    rules:
-    - if: target in [esp32s3]
-    - if: idf_version < 6.0.0
-
-  espressif/esp_lcd_touch_st7123: ^1.0.2
-  espressif/iot_usbh_rndis:
-    version: ^0.3.1
-    rules:
-    - if: target in [esp32s3, esp32p4]
-
-  espressif/bq27220:
-    public: true
-    version: '*'
+  # 以下 6 个暂时只能走本地源码（组件名 = 本地目录名）：
+  #   my-mqtt      ：registry 0.3.0 的发布 payload 存在 Impl 内定长数组（Kconfig 上限
+  #                  2048），而 MCP tools/list 的 JSON 有数 KB，Publish 直接返回 false；
+  #                  本地 0.3.1 改为按实际长度堆分配（CONFIG_MY_MQTT_MAX_PUBLISH_LEN=8192），
+  #                  等发 0.3.2 后删掉 override_path
+  #   my-wifi      ：registry 1.2.1 的 MyWifi::Start() 没建默认事件循环，
+  #                  直接注册事件处理器会 ESP_ERR_INVALID_STATE abort（本地 1.2.2 已修），
+  #                  等发 1.2.3 后删掉 override_path
+  #   my-storage   ：registry API 已有 2.0.0，但 manager 实际读的 CDN 镜像
+  #                  components-file.espressif.com/.../my-storage.json 还是
+  #                  2026-08-13 的旧缓存（只到 1.1.0），等镜像刷新后删掉
+  #   my-background：latest registry 只有 2.0.0，而 my-asynctcp/my-mqtt 要 >=2.1.0/2.1.1
+  #   my-asynctcp  ：latest registry 只有 1.5.0，而 my-asyncwebserver/my-mqtt 要 >=1.7.1
+  #   my-tls       ：registry 0.4.0 的 src/tls_RecordEngine.cc:412 用 "%s" 写 160 字节
+  #                  缓冲，-Werror=format-truncation 下编译失败（本地已改 "%.100s"），
+  #                  等发 0.4.1 后删掉 override_path
+  smallin/my-wifi:
+    version: '>=1.2.2'
+    override_path: ../../ComponentsDev/components/my-wifi
+  smallin/my-storage:
+    version: '>=2.0.0'
+    override_path: ../../ComponentsDev/components/my-storage
+  smallin/my-background:
+    version: '>=2.1.0'
+    override_path: ../../ComponentsDev/components/my-background
+  smallin/my-asynctcp:
+    version: '>=1.7.2'
+    override_path: ../../ComponentsDev/components/my-asynctcp
+  smallin/my-tls:
+    version: '>=0.4.0'
+    override_path: ../../ComponentsDev/components/my-tls
+  smallin/my-mqtt:
+    version: '>=0.3.1'
+    override_path: ../../ComponentsDev/components/my-mqtt
 
   ## Required IDF version
   idf:
     version: '>=6.0.1'
-  kevincoooool/esp_lcd_st7102:
-    version: ^1.0.4
-    rules:
-    - if: target in [esp32p4]
-  m5stack/m5ioe1: ^1.0.9
-  m5stack/m5pm1: ^1.0.7
-
-  cube32esp/xpowerslib: ^0.3.3
-
-  # smallin 自建组件（my-xiaozhi 分支）
-  smallin/my-audio-player: ^0.6.0
-  smallin/my-background: '*'
-  smallin/my-nvs: ^1.2.0
-  smallin/my-sysinfo: ^1.0.3

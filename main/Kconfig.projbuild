@@ -41,86 +41,8 @@ choice
 
     config LANGUAGE_ZH_CN
         bool "Chinese"
-    config LANGUAGE_ZH_TW
-        bool "Chinese Traditional"
     config LANGUAGE_EN_US
         bool "English"
-    config LANGUAGE_JA_JP
-        bool "Japanese"
-    config LANGUAGE_KO_KR
-        bool "Korean"
-    config LANGUAGE_VI_VN
-        bool "Vietnamese"
-    config LANGUAGE_TH_TH
-        bool "Thai"
-    config LANGUAGE_DE_DE
-        bool "German"
-    config LANGUAGE_FR_FR
-        bool "French"
-    config LANGUAGE_ES_ES
-        bool "Spanish"
-    config LANGUAGE_IT_IT
-        bool "Italian"
-    config LANGUAGE_RU_RU
-        bool "Russian"
-    config LANGUAGE_AR_SA
-        bool "Arabic"
-    config LANGUAGE_HI_IN
-        bool "Hindi"
-    config LANGUAGE_MR_IN
-        bool "Marathi"
-    config LANGUAGE_PT_PT
-        bool "Portuguese"
-    config LANGUAGE_PT_BR
-        bool "Portuguese (Brazil)"
-    config LANGUAGE_PL_PL
-        bool "Polish"
-    config LANGUAGE_CS_CZ
-        bool "Czech"
-    config LANGUAGE_FI_FI
-        bool "Finnish"
-    config LANGUAGE_TR_TR
-        bool "Turkish"
-    config LANGUAGE_ID_ID
-        bool "Indonesian"
-    config LANGUAGE_UK_UA
-        bool "Ukrainian"
-    config LANGUAGE_BE_BY
-        bool "Belarusian"
-    config LANGUAGE_RO_RO
-        bool "Romanian"
-    config LANGUAGE_BG_BG
-        bool "Bulgarian"
-    config LANGUAGE_CA_ES
-        bool "Catalan"
-    config LANGUAGE_DA_DK
-        bool "Danish"
-    config LANGUAGE_EL_GR
-        bool "Greek"
-    config LANGUAGE_FA_IR
-        bool "Persian"
-    config LANGUAGE_FIL_PH
-        bool "Filipino"
-    config LANGUAGE_HE_IL
-        bool "Hebrew"
-    config LANGUAGE_HR_HR
-        bool "Croatian"
-    config LANGUAGE_HU_HU
-        bool "Hungarian"
-    config LANGUAGE_MS_MY
-        bool "Malay"
-    config LANGUAGE_NB_NO
-        bool "Norwegian"
-    config LANGUAGE_NL_NL
-        bool "Dutch"
-    config LANGUAGE_SK_SK
-        bool "Slovak"
-    config LANGUAGE_SL_SI
-        bool "Slovenian"
-    config LANGUAGE_SV_SE
-        bool "Swedish"
-    config LANGUAGE_SR_RS
-        bool "Serbian"
 endchoice
 
 choice BOARD_TYPE
@@ -562,14 +484,9 @@ menu "WiFi Configuration Method"
         default y
         help
             Use WiFi Hotspot to transmit WiFi configuration data
-    config USE_ESP_BLUFI_WIFI_PROVISIONING
-        bool "ESP-BluFi"
-        select BT_ENABLED
-        select BT_BLE_42_FEATURES_SUPPORTED
-        select BT_BLE_BLUFI_ENABLE
-        help
-            Use the PSA Crypto based BluFi security protocol adopted by ESP-IDF 6.
-            The provisioning client must support ffdhe3072, SHA-256, and AES-CTR.
+    # BluFi 配网已随 78/esp-wifi-connect 一并移除（改由 MyWifi::EnterConfigMode
+    # 提供的热点配网 + HTTP 表单完成），所以这里不再暴露 BluFi 选项，避免误选后
+    # select BT_ENABLED 白白把蓝牙协议栈编进镜像。
 endmenu
 
 config AUDIO_DEBUG_UDP_SERVER

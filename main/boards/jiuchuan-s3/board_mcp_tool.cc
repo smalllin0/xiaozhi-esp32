@@ -658,6 +658,9 @@ ToolResult BoardMcpTool::HandleScreenControl(const PropertyList& properties)
     auto cmd = properties["control"].value<bool>();
 
     esp_err_t ret = ApplyScreenState(cmd);
+    if (cmd) {
+
+    }
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Screen control failed: %s", esp_err_to_name(ret));
         return std::unexpected("Screen control failed: " + std::string(esp_err_to_name(ret)));

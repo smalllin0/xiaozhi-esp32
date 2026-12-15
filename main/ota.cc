@@ -3,6 +3,7 @@
 #include "cjson_utils.h"
 #include "protocols/protocol.h"
 #include "my_nvs.h"
+#include "net/net_util.h"
 #include "system_info.h"
 
 #include <freertos/FreeRTOS.h>
@@ -15,7 +16,6 @@
 #include <esp_efuse.h>
 #include <esp_efuse_table.h>
 #include <esp_heap_caps.h>
-#include <http_parser.h>
 #include <strings.h>
 #ifdef SOC_HMAC_SUPPORTED
 #include <esp_hmac.h>
@@ -53,11 +53,8 @@ bool Ota::IsValidUrl(std::string_view url) {
         }
     }
 
-    http_parser_url parsed{};
-    return http_parser_parse_url(url.data(), url.size(), 0, &parsed) == 0 &&
-           (parsed.field_set & (1 << UF_SCHEMA)) && (parsed.field_set & (1 << UF_HOST)) &&
-           parsed.field_data[UF_HOST].len > 0 &&
-           (!(parsed.field_set & (1 << UF_PORT)) || parsed.port > 0);
+    NetUrl parsed;
+    return ParseNetUrl(std::string(url), false, parsed);
 }
 
 Ota::Ota() {

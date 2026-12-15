@@ -5,9 +5,8 @@
 #include <cJSON.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/event_groups.h>
-#include <mqtt.h>
 #include <psa/crypto.h>
-#include <udp.h>
+#include "net/network_interface.h"
 #include "protocol.h"
 #include "udp_probe.h"
 
@@ -41,6 +40,7 @@ private:
 
     EventGroupHandle_t event_group_handle_;
 
+    std::string subscribe_topic_;
     std::string publish_topic_;
 
     mutable std::mutex channel_mutex_;

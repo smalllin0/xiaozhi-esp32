@@ -1,13 +1,9 @@
 #ifndef BOARD_H
 #define BOARD_H
 
-#include <http.h>
-#include <web_socket.h>
-#include <mqtt.h>
-#include <udp.h>
+#include "net/network_interface.h"
 #include <string>
 #include <functional>
-#include <network_interface.h>
 #include <esp_system.h>
 #include <cJSON.h>
 

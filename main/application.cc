@@ -23,6 +23,7 @@ portMUX_TYPE BgLock::mux = portMUX_INITIALIZER_UNLOCKED;
 #include <algorithm>
 #include <cstring>
 #include <limits>
+#include <new>
 
 #define TAG "Application"
 
@@ -105,7 +106,7 @@ void Application::Initialize() {
     // Load local fonts, images and speech models before starting the network. A pending
     // update must finish first: these resources can reference the partition being rewritten.
     {
-        MyNVS settings("assets", NVS_READONLY);
+        MyNVS settings("assets", NVS_READWRITE);
         if ([&](){ std::string v = (""); settings.read("download_url", v); return v; }().empty()) {
             CheckAssetsVersion();
         }
@@ -881,15 +882,73 @@ void Application::ContinueOpenAudioChannel(ListeningMode mode) {
     board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
 
     if (!protocol_->IsAudioChannelOpened()) {
-        if (!protocol_->OpenAudioChannel()) {
+        // OpenAudioChannel() 会阻塞等待服务器的 hello。它不能在共享的
+        // MyBackground 线程上执行：hello 的发布命令和收包扫描都排在同一个
+        // 后台队列里，阻塞等待会把它们一起堵住，直到 10s 超时。
+        if (!OpenAudioChannelAsync([this, mode]() { SetListeningMode(mode); })) {
             // Return to idle so the device is not stuck in the connecting
             // state (not every failure path reports a network error)
             SetDeviceState(kDeviceStateIdle);
-            return;
         }
+        return;
     }
 
     SetListeningMode(mode);
+}
+
+namespace {
+struct AudioChannelOpenContext {
+    Application* app;
+    std::function<void()> on_opened;
+};
+}  // namespace
+
+bool Application::OpenAudioChannelAsync(std::function<void()> on_opened) {
+    bool expected = false;
+    if (!open_audio_channel_in_progress_.compare_exchange_strong(expected, true)) {
+        // 已有一次打开流程在进行，结果由它统一回投递
+        return true;
+    }
+    auto* ctx = new (std::nothrow) AudioChannelOpenContext{this, std::move(on_opened)};
+    if (ctx == nullptr) {
+        open_audio_channel_in_progress_.store(false, std::memory_order_release);
+        return false;
+    }
+    if (xTaskCreate(&Application::OpenAudioChannelTask, "audio_open", 8192, ctx, 2, nullptr) !=
+        pdPASS) {
+        open_audio_channel_in_progress_.store(false, std::memory_order_release);
+        delete ctx;
+        return false;
+    }
+    return true;
+}
+
+void Application::OpenAudioChannelTask(void* arg) {
+    auto* ctx = static_cast<AudioChannelOpenContext*>(arg);
+    Application* app = ctx->app;
+    bool opened = false;
+    if (app->protocol_) {
+        opened = app->protocol_->OpenAudioChannel();
+    }
+    auto on_opened = std::move(ctx->on_opened);
+    delete ctx;
+    app->open_audio_channel_in_progress_.store(false, std::memory_order_release);
+    app->Schedule([app, opened, on_opened = std::move(on_opened)]() mutable {
+        if (!opened) {
+            app->SetDeviceState(kDeviceStateIdle);
+            return;
+        }
+        if (app->GetDeviceState() != kDeviceStateConnecting) {
+            if (app->protocol_) {
+                app->protocol_->CloseAudioChannel();
+            }
+            return;
+        }
+        if (on_opened) {
+            on_opened();
+        }
+    });
+    vTaskDelete(nullptr);
 }
 
 void Application::HandleStartListeningEvent() {
@@ -1016,31 +1075,35 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
     auto& board = Board::GetInstance();
     board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
 
+    auto proceed = [this, wake_word]() {
+        ESP_LOGI(TAG, "Wake word detected: %s", wake_word.c_str());
+#if CONFIG_SEND_WAKE_WORD_DATA
+        // Encode and send the wake word data to the server
+        while (auto packet = audio_service_.PopWakeWordPacket()) {
+            protocol_->SendAudio(std::move(packet));
+        }
+        // Set the chat state to wake word detected
+        protocol_->SendWakeWordDetected(wake_word);
+        SetListeningMode(GetDefaultListeningMode());
+#else
+        // Set flag to play popup sound after state changes to listening
+        // (PlaySound here would be cleared by ResetDecoder in EnableVoiceProcessing)
+        play_popup_on_listening_ = true;
+        SetListeningMode(GetDefaultListeningMode());
+#endif
+    };
+
     if (!protocol_->IsAudioChannelOpened()) {
-        if (!protocol_->OpenAudioChannel()) {
+        // 同 ContinueOpenAudioChannel：阻塞等待 hello 必须离开 MyBackground 线程
+        if (!OpenAudioChannelAsync(proceed)) {
             // Return to idle so the device is not stuck in the connecting
             // state (not every failure path reports a network error), and
             // wake word detection is re-enabled by the idle state handler.
             SetDeviceState(kDeviceStateIdle);
-            return;
         }
+        return;
     }
-
-    ESP_LOGI(TAG, "Wake word detected: %s", wake_word.c_str());
-#if CONFIG_SEND_WAKE_WORD_DATA
-    // Encode and send the wake word data to the server
-    while (auto packet = audio_service_.PopWakeWordPacket()) {
-        protocol_->SendAudio(std::move(packet));
-    }
-    // Set the chat state to wake word detected
-    protocol_->SendWakeWordDetected(wake_word);
-    SetListeningMode(GetDefaultListeningMode());
-#else
-    // Set flag to play popup sound after state changes to listening
-    // (PlaySound here would be cleared by ResetDecoder in EnableVoiceProcessing)
-    play_popup_on_listening_ = true;
-    SetListeningMode(GetDefaultListeningMode());
-#endif
+    proceed();
 }
 
 void Application::HandleStateChangedEvent() {

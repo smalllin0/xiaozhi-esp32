@@ -10,7 +10,7 @@
 
 #include <esp_err.h>
 #include "board.h"
-#include "network_error.h"
+#include "net/network_error.h"
 
 class Ota {
 public:

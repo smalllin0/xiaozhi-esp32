@@ -5,22 +5,13 @@ set(SOURCES "audio/audio_codec.cc"
             "audio/audio_output.cc"
             "audio/demuxer/ogg_demuxer.cc"
             "notify/notify_player.cc"
-            "audio/codecs/no_audio_codec.cc"
-            "audio/codecs/box_audio_codec.cc"
             "audio/codecs/es8311_audio_codec.cc"
-            "audio/codecs/es8374_audio_codec.cc"
-            "audio/codecs/es8388_audio_codec.cc"
-            "audio/codecs/es8389_audio_codec.cc"
-            "audio/codecs/dummy_audio_codec.cc"
             "led/single_led.cc"
-            "led/circular_strip.cc"
-            "led/gpio_led.cc"
             "display/display.cc"
             "display/text_glyph.cc"
             "display/lcd_display.cc"
             "display/oled_display.cc"
             "display/lvgl_display/lvgl_display.cc"
-            "display/emote_display.cc"
             "display/lvgl_display/emoji_collection.cc"
             "display/lvgl_display/lvgl_theme.cc"
             "display/lvgl_display/lvgl_font.cc"
@@ -34,12 +25,19 @@ set(SOURCES "audio/audio_codec.cc"
             "protocols/text_glyph_payload.cc"
             "protocols/mqtt_protocol.cc"
             "protocols/websocket_protocol.cc"
+            "net/network_error.cc"
+            "net/net_util.cc"
+            "net/net_connector.cc"
+            "net/http_client.cc"
+            "net/websocket_client.cc"
+            "net/mqtt_client.cc"
+            "net/udp_client.cc"
+            "net/wifi_network.cc"
             "mcp_server.cc"
             "mcp_tools.cc"
             "system_info.cc"
             "application.cc"
             "ota.cc"
-            "boards/common/portal_settings.cc"
             "device_state_machine.cc"
             "assets.cc"
             "main.cc"
@@ -51,24 +49,13 @@ set(INCLUDE_DIRS "." "display" "display/lvgl_display" "display/lvgl_display/jpg"
 list(APPEND SOURCES
     "boards/common/board.cc"
     "boards/common/wifi_board.cc"
-    "boards/common/ml307_board.cc"
-    "boards/common/nt26_board.cc"
-    "boards/common/dual_network_board.cc"
     "boards/common/adc_battery_monitor.cc"
-    "boards/common/axp2101.cc"
     "boards/common/backlight.cc"
     "boards/common/button.cc"
     "boards/common/i2c_device.cc"
-    "boards/common/knob.cc"
     "boards/common/power_save_timer.cc"
     "boards/common/press_to_talk_mcp_tool.cc"
-    "boards/common/sleep_timer.cc"
-    "boards/common/sy6970.cc"
-    "boards/common/system_reset.cc"
 )
-if(CONFIG_XIAOZHI_NETWORK_ETHERNET)
-    list(APPEND SOURCES "boards/common/ethernet_board.cc")
-endif()
 list(APPEND INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/boards/common)
 
 
@@ -158,10 +145,6 @@ else()
     list(APPEND SOURCES "audio/wake_words/esp_wake_word.cc")
 endif()
 
-# Auto Select Additional Sources
-if (CONFIG_USE_ESP_BLUFI_WIFI_PROVISIONING)
-    list(APPEND SOURCES "boards/common/blufi.cpp")
-endif ()
 # Select language directory according to Kconfig
 if(CONFIG_LANGUAGE_ZH_CN)
     set(LANG_DIR "zh-CN")
@@ -277,38 +260,6 @@ endif()
 
 file(GLOB COMMON_SOUNDS ${CMAKE_CURRENT_SOURCE_DIR}/assets/common/*.ogg)
 
-# If target chip is ESP32, exclude specific files to avoid build errors
-if(CONFIG_IDF_TARGET_ESP32)
-    list(REMOVE_ITEM SOURCES "audio/codecs/box_audio_codec.cc"
-                             "audio/codecs/es8388_audio_codec.cc"
-                             "audio/codecs/es8389_audio_codec.cc"
-                             "led/gpio_led.cc"
-                             "display/lvgl_display/jpg/image_to_jpeg.cpp"
-                             "display/lvgl_display/jpg/jpeg_to_image.c"
-                             "boards/common/nt26_board.cc"
-                             "boards/common/ml307_board.cc"
-                             "boards/common/dual_network_board.cc"
-                             )
-endif()
-
-# Include EspVideo if target is ESP32S3 or ESP32P4
-if(CONFIG_IDF_TARGET_ESP32S3 OR CONFIG_IDF_TARGET_ESP32P4)
-    list(APPEND SOURCES "boards/common/esp_video.cc"
-                        "boards/common/rndis_board.cc"
-                        )
-endif()
-
-# Include EspVideo if target is ESP32S31
-if(CONFIG_IDF_TARGET_ESP32S31)
-    list(APPEND SOURCES "boards/common/esp_video.cc")
-endif()
-
-
-# Include Esp32Camera if target is ESP32S3
-if(CONFIG_IDF_TARGET_ESP32S3)
-    list(APPEND SOURCES "boards/common/esp32_camera.cc")
-endif()
-
 set(MAIN_PRIV_REQUIRES_EXTRA "")
 if(CONFIG_XIAOZHI_NETWORK_ETHERNET AND CONFIG_XIAOZHI_ETH_PHY_IP101)
     list(APPEND MAIN_PRIV_REQUIRES_EXTRA espressif__ip101)
@@ -347,7 +298,6 @@ idf_component_register(SRCS ${SOURCES}
                         esp_driver_tsens
                         esp_app_format
                         app_update
-                        http_parser
                         spi_flash
                         mbedtls
                         console
@@ -357,8 +307,13 @@ idf_component_register(SRCS ${SOURCES}
                         xiaozhi-fonts
                         smallin__my-audio-player
                         smallin__my-nvs
-                        smallin__my-sysinfo
                         smallin__my-background
+                        smallin__my-wifi
+                        smallin__my-tls
+                        smallin__my-asynctcp
+                        smallin__my-asyncwebserver
+                        smallin__my-asyncudp
+                        smallin__my-mqtt
                         ${MAIN_PRIV_REQUIRES_EXTRA}
                     )
 

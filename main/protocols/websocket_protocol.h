@@ -4,7 +4,7 @@
 
 #include "protocol.h"
 
-#include <web_socket.h>
+#include "net/network_interface.h"
 #include <freertos/FreeRTOS.h>
 #include <freertos/event_groups.h>
 

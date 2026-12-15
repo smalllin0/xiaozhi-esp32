@@ -10,10 +10,18 @@
 #include <algorithm>
 #include <charconv>
 #include <cstring>
+#include <new>
 #include <system_error>
 #include "assets/lang_config.h"
 
 #define TAG "MQTT"
+
+namespace {
+struct MqttReconnectContext {
+    MqttProtocol* protocol;
+    std::shared_ptr<std::atomic<bool>> alive;
+};
+}  // namespace
 
 MqttProtocol::MqttProtocol() {
     event_group_handle_ = xEventGroupCreate();
@@ -27,11 +35,23 @@ MqttProtocol::MqttProtocol() {
                 if (app.GetDeviceState() == kDeviceStateIdle) {
                     ESP_LOGI(TAG, "Reconnecting to MQTT server");
                     auto alive = protocol->alive_;  // Capture alive flag
-                    app.Schedule([protocol, alive]() {
-                        if (*alive) {
-                            protocol->StartMqttClient(false);
+                    // StartMqttClient 会阻塞等 CONNACK，不能在 MyBackground 上跑
+                    // （MyBackground 负责收发和 CONNECT/PUBLISH 的投递，等它自己会自锁）。
+                    auto* ctx = new (std::nothrow) MqttReconnectContext{protocol, alive};
+                    if (ctx != nullptr) {
+                        if (xTaskCreate(
+                                [](void* arg) {
+                                    auto* c = static_cast<MqttReconnectContext*>(arg);
+                                    if (c->alive && *c->alive) {
+                                        c->protocol->StartMqttClient(false);
+                                    }
+                                    delete c;
+                                    vTaskDelete(nullptr);
+                                },
+                                "mqtt_reconnect", 6144, ctx, 2, nullptr) != pdPASS) {
+                            delete ctx;
                         }
-                    });
+                    }
                 }
             },
         .arg = this,
@@ -93,6 +113,9 @@ bool MqttProtocol::StartMqttClient(bool report_error) {
     auto password = [&](){ std::string v = (""); settings.read("password", v); return v; }();
     int keepalive_interval = [&](){ int32_t v = (240); settings.read("keepalive", v); return v; }();
     publish_topic_ = [&](){ std::string v = (""); settings.read("publish_topic", v); return v; }();
+    subscribe_topic_ = [&](){ std::string v = (""); settings.read("subscribe_topic", v); return v; }();
+    ESP_LOGI(TAG, "MQTT topics: publish=%s subscribe=%s", publish_topic_.c_str(),
+             subscribe_topic_.c_str());
 
     if (endpoint.empty()) {
         ESP_LOGW(TAG, "MQTT endpoint is not specified");
@@ -195,6 +218,11 @@ bool MqttProtocol::StartMqttClient(bool report_error) {
     }
 
     ESP_LOGI(TAG, "Connected to endpoint");
+    if (!subscribe_topic_.empty()) {
+        // 旧实现用 QoS 2 订阅；my-mqtt 的订阅只支持 0/1，这里用 1
+        const bool ok = mqtt_->Subscribe(subscribe_topic_, 1);
+        ESP_LOGI(TAG, "Subscribe %s -> %s", subscribe_topic_.c_str(), ok ? "queued" : "failed");
+    }
     return true;
 }
 
