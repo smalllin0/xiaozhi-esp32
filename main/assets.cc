@@ -13,6 +13,7 @@
 #include <esp_timer.h>
 #include <cbin_font.h>
 #include <noto_font_bundle.h>
+#include "net/http_await.h"
 
 #include <cstring>
 
@@ -498,104 +499,43 @@ bool Assets::Download(std::string url,
 
     auto network = Board::GetInstance().GetNetwork();
     auto http = network->CreateHttp(0);
-
-    if (auto opened = http->Open("GET", url); !opened) {
-        ESP_LOGE(TAG, "Failed to open HTTP connection: %s", opened.error().ToString().c_str());
-        return false;
-    }
-
-    auto status_code = http->GetStatusCode();
-    if (!status_code) {
-        ESP_LOGE(TAG, "Failed to read HTTP status: %s", status_code.error().ToString().c_str());
-        return false;
-    }
-    if (*status_code != 200) {
-        ESP_LOGE(TAG, "Failed to get assets, status code: %d", *status_code);
-        return false;
-    }
-
-    size_t content_length = http->GetBodyLength();
-
-    if (content_length == 0) {
-        ESP_LOGE(TAG, "Failed to get content length");
-        return false;
-    }
-
-    if (content_length > partition_->size) {
-        ESP_LOGE(TAG, "Assets file size (%u) is larger than partition size (%lu)", content_length,
-                 partition_->size);
-        return false;
-    }
+    HttpRequest request;
+    request.method = "GET";
+    request.url = url;
 
     constexpr size_t HEADER_SIZE = 12;
-
-    if (content_length < HEADER_SIZE) {
-        ESP_LOGE(TAG, "Content length (%u) is smaller than header size (%u)", content_length,
-                 HEADER_SIZE);
-        return false;
-    }
-
     const size_t SECTOR_SIZE = esp_partition_get_main_flash_sector_size();
-    using BufferPtr = std::unique_ptr<char, decltype(&heap_caps_free)>;
 
-    BufferPtr buffer(static_cast<char*>(heap_caps_malloc(SECTOR_SIZE, MALLOC_CAP_INTERNAL)),
-                     &heap_caps_free);
-
-    if (!buffer) {
-        ESP_LOGE(TAG, "Failed to allocate buffer");
-        return false;
-    }
-
-    // Unapply the partition
-    UnApplyPartition();
-
-    size_t sectors_to_erase = (content_length + SECTOR_SIZE - 1) / SECTOR_SIZE;
-    size_t total_erase_size = sectors_to_erase * SECTOR_SIZE;
-    ESP_LOGI(TAG,
-             "Sector size: %u, content length: %u, "
-             "sectors to erase: %u, total erase size: %u",
-             SECTOR_SIZE, content_length, sectors_to_erase, total_erase_size);
-
+    uint64_t content_length = 0;
     size_t total_written = 0;
     size_t recent_written = 0;
     size_t current_sector = 0;
-
     int64_t last_calc_time = esp_timer_get_time();
-
     uint8_t header_buf[HEADER_SIZE];
     size_t header_collected = 0;
-    bool success = false;
-    while (true) {
-        auto ret = http->Read(buffer.get(), SECTOR_SIZE);
-        if (!ret) {
-            ESP_LOGE(TAG, "Failed to read HTTP data: %s", ret.error().ToString().c_str());
-            break;
-        }
-        int n = *ret;
+    bool failed = false;
 
-        if (n == 0) {
-            // End of data
-            success = true;
-            break;
+    // body 回调在 bg 线程执行；资源包升级期间音频未播放，写分区可接受。
+    auto write_chunk = [&](const char* data, size_t len) {
+        if (failed || len == 0) {
+            return;
         }
-
         size_t buf_pos = 0;
 
         // Collect header
         if (header_collected < HEADER_SIZE) {
             size_t need = HEADER_SIZE - header_collected;
-            size_t take = std::min(static_cast<size_t>(n), need);
-            memcpy(header_buf + header_collected, buffer.get(), take);
+            size_t take = std::min(len, need);
+            memcpy(header_buf + header_collected, data, take);
             header_collected += take;
             buf_pos += take;
         }
 
         // Write payload
-        if ((size_t)n > buf_pos) {
-            size_t write_len = (size_t)n - buf_pos;
+        if (len > buf_pos) {
+            size_t write_len = len - buf_pos;
             size_t write_end_offset = HEADER_SIZE + total_written + write_len;
             size_t needed_sectors = (write_end_offset + SECTOR_SIZE - 1) / SECTOR_SIZE;
-            // Erase sectors
             bool erase_failed = false;
             while (current_sector < needed_sectors) {
                 size_t sector_start = current_sector * SECTOR_SIZE;
@@ -619,15 +559,17 @@ bool Assets::Download(std::string url,
             }
 
             if (erase_failed) {
-                break;
+                failed = true;
+                return;
             }
 
             esp_err_t err = esp_partition_write(partition_, HEADER_SIZE + total_written,
-                                                buffer.get() + buf_pos, write_len);
+                                                data + buf_pos, write_len);
             if (err != ESP_OK) {
                 ESP_LOGE(TAG, "Failed to write to assets partition at offset %u: %s",
                          (unsigned int)(HEADER_SIZE + total_written), esp_err_to_name(err));
-                break;
+                failed = true;
+                return;
             }
 
             total_written += write_len;
@@ -649,6 +591,34 @@ bool Assets::Download(std::string url,
             last_calc_time = esp_timer_get_time();
             recent_written = 0;
         }
+    };
+
+    auto result = HttpAwait::Run(*http, request, {
+        .on_head = [&](const HttpHead& head) {
+            if (head.status_code != 200) {
+                ESP_LOGE(TAG, "Failed to get assets, status code: %d", head.status_code);
+                failed = true;
+                return;
+            }
+            content_length = head.content_length;
+            if (content_length == 0 || content_length > partition_->size ||
+                content_length < HEADER_SIZE) {
+                ESP_LOGE(TAG, "Invalid assets content length: %u", (unsigned int)content_length);
+                failed = true;
+                return;
+            }
+            size_t sectors_to_erase = (content_length + SECTOR_SIZE - 1) / SECTOR_SIZE;
+            ESP_LOGI(TAG,
+                     "Sector size: %u, content length: %u, sectors to erase: %u, total erase: %u",
+                     SECTOR_SIZE, content_length, sectors_to_erase, sectors_to_erase * SECTOR_SIZE);
+            UnApplyPartition();
+        },
+        .on_body = [&](const char* data, size_t len) { write_chunk(data, len); },
+    });
+
+    bool success = result.ok && !failed;
+    if (!result.ok) {
+        ESP_LOGE(TAG, "Assets request failed: %s", result.error.ToString().c_str());
     }
 
     // Check if the downloaded size matches the expected size
@@ -666,6 +636,7 @@ bool Assets::Download(std::string url,
             success = false;
         }
     }
+    http->Close();
 
     if (!success) {
         ESP_LOGE(TAG, "Assets download failed");

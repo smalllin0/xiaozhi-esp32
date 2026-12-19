@@ -76,6 +76,12 @@ using ToolResult = std::expected<ReturnValue, std::string>;
 using ToolCallback = std::function<ToolResult(const PropertyList&)>;
 using ContextToolCallback = ToolResult (*)(const PropertyList&, const McpRequestContext&);
 
+// 异步工具：CallAsync 立即返回，IO 完成后通过 done 交回结果。
+// done 在 MyBackground 线程被调用；context / response_sender 由调用方保活到那时。
+using ToolDone = std::function<void(ToolResult)>;
+using AsyncToolCallback =
+    std::function<void(const PropertyList&, const McpRequestContext&, ToolDone)>;
+
 enum PropertyType { kPropertyTypeBoolean, kPropertyTypeInteger, kPropertyTypeString };
 
 class Property {
@@ -282,6 +288,7 @@ private:
     PropertyList properties_;
     ToolCallback callback_;
     ContextToolCallback context_callback_ = nullptr;
+    AsyncToolCallback async_callback_;
     bool user_only_ = false;
 
 public:
@@ -296,11 +303,19 @@ public:
           properties_(properties),
           context_callback_(callback) {}
 
+    McpTool(const std::string& name, const std::string& description, const PropertyList& properties,
+            AsyncToolCallback callback)
+        : name_(name),
+          description_(description),
+          properties_(properties),
+          async_callback_(std::move(callback)) {}
+
     void set_user_only(bool user_only) { user_only_ = user_only; }
     inline const std::string& name() const { return name_; }
     inline const std::string& description() const { return description_; }
     inline const PropertyList& properties() const { return properties_; }
     inline bool user_only() const { return user_only_; }
+    inline bool is_async() const { return static_cast<bool>(async_callback_); }
 
     std::string to_json() const {
         std::vector<std::string> required = properties_.GetRequired();
@@ -372,10 +387,9 @@ public:
         return json_str != nullptr ? std::string(json_str.get()) : std::string();
     }
 
-    std::expected<std::string, std::string> Call(const PropertyList& properties,
-                                                 const McpRequestContext& context = {}) {
-        auto callback_result = context_callback_ != nullptr ? context_callback_(properties, context)
-                                                            : callback_(properties);
+    /// @brief 把工具结果编码成 MCP result JSON；同步/异步路径共用
+    static std::expected<std::string, std::string> EncodeResult(
+        ToolResult callback_result, const McpRequestContext& context) {
         if (!callback_result) {
             return std::unexpected(std::move(callback_result.error()));
         }
@@ -388,7 +402,6 @@ public:
             owned_json.reset(std::get<cJSON*>(return_value));
         }
 
-        // 返回结果
         CJsonUniquePtr result(cJSON_CreateObject());
         CJsonUniquePtr content(cJSON_CreateArray());
         if (result == nullptr || content == nullptr) {
@@ -449,6 +462,19 @@ public:
         }
         return std::string(json_str.get());
     }
+
+    std::expected<std::string, std::string> Call(const PropertyList& properties,
+                                                 const McpRequestContext& context = {}) {
+        auto callback_result = context_callback_ != nullptr ? context_callback_(properties, context)
+                                                            : callback_(properties);
+        return EncodeResult(std::move(callback_result), context);
+    }
+
+    /// @brief 异步工具入口：立即返回，结果通过 done 回调交回
+    /// @note done 在 MyBackground 线程被调用
+    void CallAsync(const PropertyList& properties, const McpRequestContext& context, ToolDone done) {
+        async_callback_(properties, context, std::move(done));
+    }
 };
 
 class McpServer {
@@ -472,8 +498,12 @@ public:
                  const PropertyList& properties, ToolCallback callback);
     void AddTool(const std::string& name, const std::string& description,
                  const PropertyList& properties, ContextToolCallback callback);
+    void AddTool(const std::string& name, const std::string& description,
+                 const PropertyList& properties, AsyncToolCallback callback);
     void AddUserOnlyTool(const std::string& name, const std::string& description,
                          const PropertyList& properties, ToolCallback callback);
+    void AddUserOnlyTool(const std::string& name, const std::string& description,
+                         const PropertyList& properties, AsyncToolCallback callback);
     void ParseMessage(const cJSON* json, ResponseSender response_sender = nullptr);
     void ParseMessage(const std::string& message, ResponseSender response_sender = nullptr);
 
@@ -484,6 +514,10 @@ private:
     void ParseCapabilities(const cJSON* capabilities);
 
     void SendResponse(const std::string& payload, const ResponseSender& response_sender);
+    /// @brief 同步/异步工具共用的结果回复：统一处理 modern 错误包装
+    void ReplyToolResult(const McpRequestContext& context,
+                         const std::expected<std::string, std::string>& result,
+                         const ResponseSender& response_sender);
     void ReplyResult(const McpRequestContext& context, const std::string& result,
                      const ResponseSender& response_sender);
     void ReplyError(const McpRequestContext& context, const std::string& message,

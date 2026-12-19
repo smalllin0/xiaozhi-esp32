@@ -14,6 +14,7 @@
 #include <cstring>
 #include <optional>
 #include <string_view>
+#include <tuple>
 
 #include "application.h"
 #include "board.h"
@@ -72,8 +73,20 @@ void McpServer::AddTool(const std::string& name, const std::string& description,
     AddTool(std::make_unique<McpTool>(name, description, properties, callback));
 }
 
+void McpServer::AddTool(const std::string& name, const std::string& description,
+                        const PropertyList& properties, AsyncToolCallback callback) {
+    AddTool(std::make_unique<McpTool>(name, description, properties, std::move(callback)));
+}
+
 void McpServer::AddUserOnlyTool(const std::string& name, const std::string& description,
                                 const PropertyList& properties, ToolCallback callback) {
+    auto tool = std::make_unique<McpTool>(name, description, properties, std::move(callback));
+    tool->set_user_only(true);
+    AddTool(std::move(tool));
+}
+
+void McpServer::AddUserOnlyTool(const std::string& name, const std::string& description,
+                                const PropertyList& properties, AsyncToolCallback callback) {
     auto tool = std::make_unique<McpTool>(name, description, properties, std::move(callback));
     tool->set_user_only(true);
     AddTool(std::move(tool));
@@ -294,6 +307,23 @@ void McpServer::SendResponse(const std::string& payload, const ResponseSender& r
     }
 }
 
+void McpServer::ReplyToolResult(const McpRequestContext& context,
+                                const std::expected<std::string, std::string>& result,
+                                const ResponseSender& response_sender) {
+    if (!result) {
+        if (context.modern) {
+            std::string error = "{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":";
+            error += JsonString(result.error().c_str());
+            error += "}]}";
+            ReplyResult(context, error, response_sender);
+        } else {
+            ReplyError(context, result.error(), response_sender);
+        }
+        return;
+    }
+    ReplyResult(context, *result, response_sender);
+}
+
 void McpServer::ReplyResult(const McpRequestContext& context, const std::string& result,
                             const ResponseSender& response_sender) {
     auto payload = ResultPrefix(context);
@@ -440,21 +470,25 @@ void McpServer::DoToolCall(McpRequestContext context, std::shared_ptr<McpTool> t
             return;
         }
     }
+    if (tool->is_async()) {
+        // 异步工具：直接在当前 bg 线程发起（起请求不阻塞），HTTP 事件回到 bg 时
+        // 通过 done 交回结果。用 shared_ptr 保活，done 可能在 CallAsync 返回后才触发。
+        auto shared = std::make_shared<std::tuple<McpRequestContext, std::shared_ptr<McpTool>,
+                                                  ResponseSender>>(
+            std::move(context), tool, std::move(response_sender));
+        tool->CallAsync(arguments, std::get<0>(*shared),
+                        [this, shared](ToolResult raw) {
+                            auto encoded = McpTool::EncodeResult(std::move(raw), std::get<0>(*shared));
+                            ReplyToolResult(std::get<0>(*shared), encoded,
+                                            std::get<2>(*shared));
+                        });
+        return;
+    }
+
     Application::GetInstance().Schedule([this, context = std::move(context), tool = std::move(tool),
                                          arguments = std::move(arguments),
                                          response_sender = std::move(response_sender)]() {
         auto result = tool->Call(arguments, context);
-        if (!result) {
-            if (context.modern) {
-                std::string error = "{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":";
-                error += JsonString(result.error().c_str());
-                error += "}]}";
-                ReplyResult(context, error, response_sender);
-            } else {
-                ReplyError(context, result.error(), response_sender);
-            }
-            return;
-        }
-        ReplyResult(context, *result, response_sender);
+        ReplyToolResult(context, result, response_sender);
     });
 }

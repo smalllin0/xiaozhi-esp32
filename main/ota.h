@@ -11,6 +11,7 @@
 #include <esp_err.h>
 #include "board.h"
 #include "net/network_error.h"
+#include "net/network_interface.h"
 
 class Ota {
 public:
@@ -64,7 +65,7 @@ private:
     std::expected<std::vector<int>, std::string> ParseVersion(const std::string& version);
     bool IsNewVersionAvailable(const std::string& currentVersion, const std::string& newVersion);
     std::string GetActivationPayload();
-    std::unique_ptr<Http> SetupHttp();
+    HttpRequest BuildRequest(const std::string& method, const std::string& url);
 };
 
 #endif // _OTA_H

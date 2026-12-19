@@ -20,9 +20,9 @@ std::unique_ptr<Udp> WifiNetwork::CreateUdp(int connect_id) {
     return std::make_unique<UdpClient>();
 }
 
-std::unique_ptr<Mqtt> WifiNetwork::CreateMqtt(int connect_id) {
+std::shared_ptr<Mqtt> WifiNetwork::CreateMqtt(int connect_id) {
     (void)connect_id;
-    return std::make_unique<MqttClient>();
+    return std::make_shared<MqttClient>();
 }
 
 std::unique_ptr<WebSocket> WifiNetwork::CreateWebSocket(int connect_id) {

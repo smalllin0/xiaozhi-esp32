@@ -2,71 +2,62 @@
 
 #include <esp_log.h>
 
-#include "net/net_util.h"
+#include <utility>
+
+#include "net/net_util.h"  // InitTlsClient
 
 namespace {
 const char* TAG = "NetConnector";
-}
+}  // namespace
 
-NetConnector::~NetConnector() {
-    Close();
-    if (done_ != nullptr) {
-        vSemaphoreDelete(done_);
-        done_ = nullptr;
-    }
-}
+NetConnector::~NetConnector() { Close(); }
 
 void NetConnector::ReadyThunk(void* ctx, net::ITransport* transport) {
     auto* self = static_cast<NetConnector*>(ctx);
     self->transport_ = transport;
-    if (self->done_ != nullptr) {
-        xSemaphoreGive(self->done_);
+    if (self->pending_done_) {
+        auto done = std::move(self->pending_done_);
+        self->pending_done_ = nullptr;
+        done(transport, NetworkError{});
     }
 }
 
 void NetConnector::FailThunk(void* ctx, err_t err) {
     auto* self = static_cast<NetConnector*>(ctx);
-    self->failed_ = true;
-    self->fail_code_ = err;
-    if (self->done_ != nullptr) {
-        xSemaphoreGive(self->done_);
+    if (self->pending_done_) {
+        auto done = std::move(self->pending_done_);
+        self->pending_done_ = nullptr;
+        const auto error = self->tls_ ? NetworkError::TlsFailed(static_cast<int>(err))
+                                      : NetworkError::ConnectFailed(static_cast<int>(err));
+        done(nullptr, error);
     }
 }
 
-bool NetConnector::Open(const std::string& host, uint16_t port, bool tls, int timeout_ms) {
+void NetConnector::OpenAsync(const std::string& hostname, const ip_addr_t& addr, uint16_t port,
+                             bool tls, OpenDone done) {
     Close();
-    failed_ = false;
-    fail_code_ = 0;
-    error_.clear();
-
-    if (done_ == nullptr) {
-        done_ = xSemaphoreCreateBinary();
-        if (done_ == nullptr) {
-            error_ = "semaphore allocation failed";
-            return false;
-        }
-    } else {
-        xSemaphoreTake(done_, 0);
-    }
-
-    ip_addr_t addr{};
-    if (!ResolveIPv4(host, addr)) {
-        error_ = "dns failed: " + host;
-        return false;
-    }
+    pending_done_ = std::move(done);
 
     if (tls) {
         if (!InitTlsClient()) {
-            error_ = "tls client init failed";
-            return false;
+            auto error = NetworkError::TlsFailed();
+            if (pending_done_) {
+                auto cb = std::move(pending_done_);
+                pending_done_ = nullptr;
+                cb(nullptr, error);
+            }
+            return;
         }
-        tls_ = std::make_unique<AsyncTlsClient>(host.c_str());
+        tls_ = std::make_unique<AsyncTlsClient>(hostname.c_str());
         tls_->OnReady(&NetConnector::ReadyThunk, this);
         tls_->OnFail(&NetConnector::FailThunk, this);
         if (!tls_->Connect(addr, port)) {
-            error_ = "tls connect rejected locally";
-            Close();
-            return false;
+            auto error = NetworkError::TlsFailed();
+            if (pending_done_) {
+                auto cb = std::move(pending_done_);
+                pending_done_ = nullptr;
+                cb(nullptr, error);
+            }
         }
     } else {
         plain_ = std::make_unique<AsyncClient>();
@@ -74,32 +65,19 @@ bool NetConnector::Open(const std::string& host, uint16_t port, bool tls, int ti
         plain_->OnFail(&NetConnector::FailThunk, this);
         plain_->SetNoDelay(true);
         if (!plain_->Connect(addr, port)) {
-            error_ = "tcp connect rejected locally";
-            Close();
-            return false;
+            auto error = NetworkError::ConnectFailed();
+            if (pending_done_) {
+                auto cb = std::move(pending_done_);
+                pending_done_ = nullptr;
+                cb(nullptr, error);
+            }
         }
     }
-
-    const TickType_t ticks = pdMS_TO_TICKS(timeout_ms > 0 ? timeout_ms : 10000);
-    if (xSemaphoreTake(done_, ticks) != pdTRUE) {
-        error_ = "connect timeout: " + host + ":" + std::to_string(port);
-        Close();
-        return false;
-    }
-
-    if (transport_ == nullptr) {
-        error_ = "connect failed: " + host + ":" + std::to_string(port) +
-                 " (err=" + std::to_string(static_cast<int>(fail_code_)) + ")";
-        Close();
-        return false;
-    }
-
-    ESP_LOGI(TAG, "%s connected: %s:%u", tls ? "tls" : "tcp", host.c_str(),
-             static_cast<unsigned>(port));
-    return true;
 }
 
 void NetConnector::Close() {
+    // 先摘掉回调：关闭过程中底层可能触发 OnFail，不能让它回调上层已完成的一次连接
+    pending_done_ = nullptr;
     if (transport_ != nullptr) {
         // 先摘业务回调再半关闭：删掉包装之后底层连接由 End() 统一等回收。
         transport_->DataCallback(nullptr, nullptr);

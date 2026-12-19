@@ -4,7 +4,8 @@
 #include "protocols/protocol.h"
 #include "my_nvs.h"
 #include "net/net_util.h"
-#include "system_info.h"
+#include "net/http_await.h"
+#include "my_sysInfo.h"
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -97,23 +98,28 @@ std::string Ota::GetCheckVersionUrl() {
     return url;
 }
 
-std::unique_ptr<Http> Ota::SetupHttp() {
+HttpRequest Ota::BuildRequest(const std::string& method, const std::string& url) {
     auto& board = Board::GetInstance();
-    auto network = board.GetNetwork();
-    auto http = network->CreateHttp(0);
-    auto user_agent = SystemInfo::GetUserAgent();
-    http->SetHeader("Activation-Version", has_serial_number_ ? "2" : "1");
-    http->SetHeader("Device-Id", SystemInfo::GetMacAddress().c_str());
-    http->SetHeader("Client-Id", board.GetUuid());
-    if (has_serial_number_) {
-        http->SetHeader("Serial-Number", serial_number_.c_str());
-        ESP_LOGI(TAG, "Setup HTTP, User-Agent: %s, Serial-Number: %s", user_agent.c_str(), serial_number_.c_str());
-    }
-    http->SetHeader("User-Agent", user_agent);
-    http->SetHeader("Accept-Language", Lang::CODE);
-    http->SetHeader("Content-Type", "application/json");
+    HttpRequest request;
+    request.method = method;
+    request.url = url;
 
-    return http;
+    auto user_agent = SystemInfo::GetUserAgent();
+    request.headers.push_back({"Activation-Version", has_serial_number_ ? "2" : "1"});
+    request.headers.push_back({"Device-Id", SystemInfo::GetMacAddress()});
+    request.headers.push_back({"Client-Id", board.GetUuid()});
+    if (has_serial_number_) {
+        request.headers.push_back({"Serial-Number", serial_number_});
+        ESP_LOGI(TAG, "Setup HTTP, User-Agent: %s, Serial-Number: %s", user_agent.c_str(),
+                 serial_number_.c_str());
+    }
+    request.headers.push_back({"User-Agent", user_agent});
+    request.headers.push_back({"Accept-Language", Lang::CODE});
+    request.headers.push_back({"Content-Type", "application/json"});
+
+    // 版本检查 / 激活的响应都很小，收紧上限避免异常大响应占用内存。
+    request.max_body_bytes = 1u * 1024 * 1024;
+    return request;
 }
 
 // Device-facing OTA contract: docs/ota.md.
@@ -130,8 +136,6 @@ NetworkResult<> Ota::CheckVersion() {
         ESP_LOGE(TAG, "Check version URL is not properly set");
         return std::unexpected(NetworkError::InvalidArgument());
     }
-
-    auto http = SetupHttp();
 
     std::string data = board.GetSystemInfoJson();
     const auto root_start = data.find_first_not_of(" \r\n\t");
@@ -153,25 +157,27 @@ NetworkResult<> Ota::CheckVersion() {
                                   "\"protocol\":" + encoded.get());
     }
     std::string method = data.length() > 0 ? "POST" : "GET";
-    http->SetContent(std::move(data));
 
-    if (auto opened = http->Open(method, url); !opened) {
-        ESP_LOGE(TAG, "Failed to open HTTP connection: %s", opened.error().ToString().c_str());
-        return opened;
-    }
+    auto request = BuildRequest(method, url);
+    request.body = std::move(data);
 
-    auto status_code = http->GetStatusCode();
-    if (!status_code) {
-        ESP_LOGE(TAG, "Failed to read HTTP status: %s", status_code.error().ToString().c_str());
-        return std::unexpected(status_code.error());
+    auto http = board.GetNetwork()->CreateHttp(0);
+    std::string response;
+    auto result = HttpAwait::Run(*http, request, {
+        .on_body = [&response](const char* chunk, size_t len) {
+            response.append(chunk, len);
+        },
+    });
+    if (!result.ok) {
+        ESP_LOGE(TAG, "CheckVersion request failed: %s", result.error.ToString().c_str());
+        return std::unexpected(result.error);
     }
-    if (*status_code != 200) {
-        ESP_LOGE(TAG, "Failed to check version, status code: %d", *status_code);
-        return std::unexpected(NetworkError::HttpFailed(*status_code));
+    if (result.head.status_code != 200) {
+        ESP_LOGE(TAG, "Failed to check version, status code: %d", result.head.status_code);
+        return std::unexpected(NetworkError::HttpFailed(result.head.status_code));
     }
-
-    data = http->ReadAll();
     http->Close();
+    data = std::move(response);
 
     // Response: { "firmware": { "version": "1.0.0", "url": "http://" } }
     // Parse the JSON response and check if the version is newer
@@ -330,111 +336,146 @@ void Ota::MarkCurrentVersionValid() {
 
 bool Ota::Upgrade(const std::string& firmware_url, std::function<void(int progress, size_t speed)> callback) {
     ESP_LOGI(TAG, "Upgrading firmware from %s", firmware_url.c_str());
-    esp_ota_handle_t update_handle = 0;
     auto update_partition = esp_ota_get_next_update_partition(NULL);
     if (update_partition == NULL) {
         ESP_LOGE(TAG, "Failed to get update partition");
         return false;
     }
-
-    ESP_LOGI(TAG, "Writing to partition %s at offset 0x%lx", update_partition->label, update_partition->address);
-    bool image_header_checked = false;
-    std::string image_header;
-
-    auto network = Board::GetInstance().GetNetwork();
-    auto http = network->CreateHttp(0);
-    if (auto opened = http->Open("GET", firmware_url); !opened) {
-        ESP_LOGE(TAG, "Failed to open HTTP connection: %s", opened.error().ToString().c_str());
-        return false;
-    }
-
-    auto status_code = http->GetStatusCode();
-    if (!status_code) {
-        ESP_LOGE(TAG, "Failed to read HTTP status: %s", status_code.error().ToString().c_str());
-        return false;
-    }
-    if (*status_code != 200) {
-        ESP_LOGE(TAG, "Failed to get firmware, status code: %d", *status_code);
-        return false;
-    }
-
-    size_t content_length = http->GetBodyLength();
-    if (content_length == 0) {
-        ESP_LOGE(TAG, "Failed to get content length");
-        return false;
-    }
+    ESP_LOGI(TAG, "Writing to partition %s at offset 0x%lx", update_partition->label,
+             update_partition->address);
 
     constexpr size_t PAGE_SIZE = 4096;
-    char* buffer = (char*)heap_caps_malloc(PAGE_SIZE, MALLOC_CAP_INTERNAL);
+    constexpr size_t HEADER_SIZE = sizeof(esp_image_header_t) +
+                                   sizeof(esp_image_segment_header_t) + sizeof(esp_app_desc_t);
+
+    esp_ota_handle_t update_handle = 0;
+    bool ota_begun = false;
+    bool failed = false;
+    std::string image_header;
+    uint8_t* buffer = static_cast<uint8_t*>(heap_caps_malloc(PAGE_SIZE, MALLOC_CAP_INTERNAL));
     if (buffer == nullptr) {
         ESP_LOGE(TAG, "Failed to allocate buffer");
         return false;
     }
 
-    size_t buffer_offset = 0;  // Current data size in buffer
-    size_t total_read = 0, recent_read = 0;
-    auto last_calc_time = esp_timer_get_time();
-    while (true) {
-        auto ret = http->Read(buffer + buffer_offset, PAGE_SIZE - buffer_offset);
-        if (!ret) {
-            ESP_LOGE(TAG, "Failed to read HTTP data: %s", ret.error().ToString().c_str());
+    size_t buffer_offset = 0;
+    size_t total_read = 0;
+    size_t recent_read = 0;
+    uint64_t content_length = 0;
+    int64_t last_calc_time = esp_timer_get_time();
+
+    auto http = Board::GetInstance().GetNetwork()->CreateHttp(0);
+    // 固件下载原路径不附加 OTA 头（与改动前一致），这里只描述请求。
+    HttpRequest request;
+    request.method = "GET";
+    request.url = firmware_url;
+    // 固件镜像不受小响应上限约束，用组件默认值（64MB）。
+    request.max_body_bytes = 64ull * 1024 * 1024;
+
+    // body/on_head 回调运行在 bg 线程；OTA 前 audio_service_ 已 Stop，
+    // 这里做几毫秒的 esp_ota_write 不会打断音频播放。
+    auto result = HttpAwait::Run(*http, request, {
+        .on_head = [&](const HttpHead& head) {
+            if (head.status_code != 200) {
+                ESP_LOGE(TAG, "Failed to get firmware, status code: %d", head.status_code);
+                failed = true;
+                return;
+            }
+            content_length = head.content_length;
+            if (content_length == 0) {
+                ESP_LOGE(TAG, "Failed to get content length");
+                failed = true;
+            }
+        },
+        .on_body = [&](const char* chunk, size_t len) {
+            if (failed) {
+                return;
+            }
+            size_t consumed = 0;
+            while (consumed < len && !failed) {
+                const size_t space = PAGE_SIZE - buffer_offset;
+                const size_t take = std::min(space, len - consumed);
+                memcpy(buffer + buffer_offset, chunk + consumed, take);
+                buffer_offset += take;
+                consumed += take;
+                total_read += take;
+                recent_read += take;
+
+                // 先攒够镜像头再 esp_ota_begin，语义与原同步版一致。
+                if (!ota_begun) {
+                    image_header.append(reinterpret_cast<const char*>(buffer), buffer_offset);
+                    buffer_offset = 0;
+                    if (image_header.size() < HEADER_SIZE) {
+                        continue;
+                    }
+                    if (esp_ota_begin(update_partition, OTA_WITH_SEQUENTIAL_WRITES,
+                                      &update_handle) != ESP_OK) {
+                        ESP_LOGE(TAG, "Failed to begin OTA");
+                        failed = true;
+                        break;
+                    }
+                    // 头部里超出 HEADER_SIZE 的部分也要写进 flash。
+                    const size_t header_extra = image_header.size() - HEADER_SIZE;
+                    if (header_extra != 0) {
+                        memcpy(buffer, image_header.data() + HEADER_SIZE, header_extra);
+                        buffer_offset = header_extra;
+                    }
+                    ota_begun = true;
+                    std::string().swap(image_header);
+                    continue;
+                }
+
+                if (buffer_offset == PAGE_SIZE) {
+                    if (esp_ota_write(update_handle, buffer, buffer_offset) != ESP_OK) {
+                        ESP_LOGE(TAG, "Failed to write OTA data");
+                        failed = true;
+                        break;
+                    }
+                    buffer_offset = 0;
+                }
+
+                // 每秒回报一次进度。
+                if (esp_timer_get_time() - last_calc_time >= 1000000 && content_length != 0) {
+                    const int progress = static_cast<int>(total_read * 100 / content_length);
+                    ESP_LOGI(TAG, "Progress: %d%% (%u/%u), Speed: %uB/s", progress, total_read,
+                             content_length, recent_read);
+                    if (callback) {
+                        callback(progress, recent_read);
+                    }
+                    last_calc_time = esp_timer_get_time();
+                    recent_read = 0;
+                }
+            }
+        },
+    });
+
+    http->Close();
+
+    if (!result.ok || failed) {
+        ESP_LOGE(TAG, "Firmware download failed: %s", result.error.ToString().c_str());
+        if (ota_begun) {
+            esp_ota_abort(update_handle);
+        }
+        heap_caps_free(buffer);
+        return false;
+    }
+    if (!ota_begun) {
+        ESP_LOGE(TAG, "Firmware image too small or never began");
+        heap_caps_free(buffer);
+        return false;
+    }
+    if (buffer_offset != 0) {
+        if (esp_ota_write(update_handle, buffer, buffer_offset) != ESP_OK) {
+            ESP_LOGE(TAG, "Failed to write final OTA data");
+            esp_ota_abort(update_handle);
             heap_caps_free(buffer);
             return false;
         }
-        int n = *ret;
-
-        // Calculate speed and progress every second
-        recent_read += n;
-        total_read += n;
-        buffer_offset += n;
-        if (esp_timer_get_time() - last_calc_time >= 1000000 || n == 0) {
-            size_t progress = total_read * 100 / content_length;
-            ESP_LOGI(TAG, "Progress: %u%% (%u/%u), Speed: %uB/s", progress, total_read, content_length, recent_read);
-            if (callback) {
-                callback(progress, recent_read);
-            }
-            last_calc_time = esp_timer_get_time();
-            recent_read = 0;
-        }
-
-        if (!image_header_checked) {
-            image_header.append(buffer, buffer_offset);
-            if (image_header.size() >= sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t) + sizeof(esp_app_desc_t)) {
-                esp_app_desc_t new_app_info;
-                memcpy(&new_app_info, image_header.data() + sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t), sizeof(esp_app_desc_t));
-
-                if (esp_ota_begin(update_partition, OTA_WITH_SEQUENTIAL_WRITES, &update_handle)) {
-                    esp_ota_abort(update_handle);
-                    ESP_LOGE(TAG, "Failed to begin OTA");
-                    heap_caps_free(buffer);
-                    return false;
-                }
-
-                image_header_checked = true;
-                std::string().swap(image_header);
-            }
-        }
-
-        // Write to flash when buffer is full (4KB) or it's the last chunk
-        bool is_last_chunk = (n == 0);
-        if (buffer_offset == PAGE_SIZE || (is_last_chunk && buffer_offset > 0)) {
-            auto err = esp_ota_write(update_handle, buffer, buffer_offset);
-            if (err != ESP_OK) {
-                ESP_LOGE(TAG, "Failed to write OTA data: %s", esp_err_to_name(err));
-                esp_ota_abort(update_handle);
-                heap_caps_free(buffer);
-                return false;
-            }
-
-            buffer_offset = 0;
-        }
-
-        if (is_last_chunk) {
-            break;
-        }
     }
-    http->Close();
     heap_caps_free(buffer);
+    if (callback && content_length != 0) {
+        callback(100, recent_read);
+    }
 
     esp_err_t err = esp_ota_end(update_handle);
     if (err != ESP_OK) {
@@ -569,28 +610,29 @@ esp_err_t Ota::Activate() {
         url += "activate";
     }
 
-    auto http = SetupHttp();
+    auto request = BuildRequest("POST", url);
+    request.body = GetActivationPayload();
 
-    std::string data = GetActivationPayload();
-    http->SetContent(std::move(data));
-
-    if (auto opened = http->Open("POST", url); !opened) {
-        ESP_LOGE(TAG, "Failed to open HTTP connection: %s", opened.error().ToString().c_str());
+    auto http = Board::GetInstance().GetNetwork()->CreateHttp(0);
+    std::string response;
+    auto result = HttpAwait::Run(*http, request, {
+        .on_body = [&response](const char* chunk, size_t len) {
+            response.append(chunk, len);
+        },
+    });
+    if (!result.ok) {
+        ESP_LOGE(TAG, "Activate request failed: %s", result.error.ToString().c_str());
         return ESP_FAIL;
     }
-
-    auto status_code = http->GetStatusCode();
-    if (!status_code) {
-        ESP_LOGE(TAG, "Failed to read HTTP status: %s", status_code.error().ToString().c_str());
-        return ESP_FAIL;
-    }
-    if (*status_code == 202) {
+    const int status_code = result.head.status_code;
+    if (status_code == 202) {
         return ESP_ERR_TIMEOUT;
     }
-    if (*status_code != 200) {
-        ESP_LOGE(TAG, "Failed to activate, code: %d, body: %s", *status_code, http->ReadAll().c_str());
+    if (status_code != 200) {
+        ESP_LOGE(TAG, "Failed to activate, code: %d, body: %s", status_code, response.c_str());
         return ESP_FAIL;
     }
+    http->Close();
 
     ESP_LOGI(TAG, "Activation successful");
     return ESP_OK;

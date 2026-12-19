@@ -12,13 +12,22 @@
 
 namespace {
 constexpr int kHttpTimeoutMs = 5000;
-constexpr size_t kHttpReadBufferSize = 1024;
 const char* TAG = "NotifyPlayer";
 
 bool IsSupportedUrl(const std::string& url) {
     return url.compare(0, 7, "http://") == 0 || url.compare(0, 8, "https://") == 0;
 }
 }  // namespace
+
+/// @brief 一次通知播放的异步下载会话，生命周期由 shared_ptr 持有，
+/// 防止 Stop() 后迟到的 HTTP 回调访问已释放对象。
+struct NotifyPlayer::Download {
+    std::unique_ptr<Http> http;
+    std::unique_ptr<OggDemuxer> demuxer;
+    uint32_t playback_id{0};
+    uint32_t media_position_ms{0};
+    bool packet_error{false};
+};
 
 NotifyPlayer::NotifyPlayer(AudioService& audio_service) : audio_service_(audio_service) {}
 
@@ -38,10 +47,9 @@ bool NotifyPlayer::Start(std::string audio_url, std::vector<NotifySubtitle> subt
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (active_ || worker_running_) {
+        if (active_) {
             return false;
         }
-        audio_url_ = std::move(audio_url);
         subtitles_ = std::move(subtitles);
         displayed_text_.clear();
         subtitle_callback_ = std::move(subtitle_callback);
@@ -51,7 +59,6 @@ bool NotifyPlayer::Start(std::string audio_url, std::vector<NotifySubtitle> subt
         underrun_count_ = 0;
         next_subtitle_index_ = 0;
         active_ = true;
-        worker_running_ = true;
         cancelled_ = false;
         http_finished_ = false;
         stream_started_ = false;
@@ -59,26 +66,151 @@ bool NotifyPlayer::Start(std::string audio_url, std::vector<NotifySubtitle> subt
         completion_reported_ = false;
     }
 
-    // 下载/Ogg 解封要阻塞读 HTTP；网络层的收发回调跑在 MyBackground 上，
-    // 这里必须独占一个任务，否则会等自己。6144 与拆 bg 之前的配置一致。
-    if (xTaskCreate(WorkerEntry, "notify_http", 6144, this, 2, &task_handle_) != pdPASS) {
-        ESP_LOGE(TAG, "Failed to create notification HTTP task");
+    auto download = std::make_shared<Download>();
+    download->playback_id = playback_id;
+    download->http = Board::GetInstance().GetNetwork()->CreateHttp(0);
+    if (!download->http) {
         std::lock_guard<std::mutex> lock(mutex_);
         active_ = false;
-        worker_running_ = false;
-        cancelled_ = true;
         return false;
     }
+    download_ = download;
+
+    HttpRequest request;
+    request.method = "GET";
+    request.url = std::move(audio_url);
+    request.timeout_ms = kHttpTimeoutMs;
+    request.headers.push_back({"Accept", "audio/ogg, application/ogg"});
+    request.headers.push_back({"Accept-Encoding", "identity"});
+
+    auto self = this;
+    HttpEvents events;
+
+    events.on_head = [self, download](const HttpHead& head) {
+        if (head.status_code < 200 || head.status_code >= 300 ||
+            self->IsCancelled(download->playback_id)) {
+            ESP_LOGE(TAG, "Notification HTTP status failed: %d", head.status_code);
+            download->http->Cancel();
+            self->FinishDownload(download, false);
+            return;
+        }
+        download->demuxer = std::make_unique<OggDemuxer>();
+        download->demuxer->OnPacket(
+            [self, download](const uint8_t* data, int sample_rate, int frame_duration_ms,
+                             size_t size) {
+                if (download->packet_error || self->IsCancelled(download->playback_id)) {
+                    download->packet_error = true;
+                    return;
+                }
+
+                auto packet = std::make_unique<AudioStreamPacket>();
+                packet->sample_rate = sample_rate;
+                packet->frame_duration = frame_duration_ms;
+                packet->playback_id = download->playback_id;
+                packet->media_position_ms = download->media_position_ms;
+                packet->payload.assign(data, data + size);
+
+                {
+                    std::lock_guard<std::mutex> lock(self->mutex_);
+                    if (self->cancelled_ || !self->active_ ||
+                        download->playback_id != self->playback_id_) {
+                        download->packet_error = true;
+                        return;
+                    }
+                    self->playback_drained_ = false;
+                }
+
+                if (!self->audio_service_.PushPacketToDecodeQueue(std::move(packet), false)) {
+                    download->packet_error = true;
+                    return;
+                }
+                {
+                    std::lock_guard<std::mutex> lock(self->mutex_);
+                    self->stream_started_ = true;
+                }
+                download->media_position_ms += frame_duration_ms;
+            });
+    };
+
+    events.on_body = [self, download](const char* data, size_t len) {
+        if (download->packet_error || self->IsCancelled(download->playback_id) ||
+            !download->demuxer) {
+            return;
+        }
+        download->demuxer->Process(reinterpret_cast<const uint8_t*>(data), len);
+        if (download->demuxer->HasError()) {
+            download->packet_error = true;
+        }
+    };
+
+    events.on_done = [self, download]() {
+        if (download->packet_error || self->IsCancelled(download->playback_id) ||
+            !download->demuxer) {
+            self->FinishDownload(download, false);
+            return;
+        }
+        bool ok = download->demuxer->Finish();
+        if (!ok) {
+            ESP_LOGE(TAG, "Notification Ogg stream ended before a complete audio stream");
+        }
+        self->FinishDownload(download, ok);
+    };
+
+    events.on_error = [self, download](const NetworkError& error) {
+        if (!self->IsCancelled(download->playback_id)) {
+            ESP_LOGE(TAG, "Notification HTTP failed: %s", error.ToString().c_str());
+        }
+        self->FinishDownload(download, false);
+    };
+
+    download->http->Start(request, std::move(events));
     return true;
 }
 
+void NotifyPlayer::FinishDownload(const std::shared_ptr<Download>& download, bool success) {
+    FinishedCallback callback;
+    uint32_t completed_playback_id = 0;
+    bool report_success = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (download->playback_id != playback_id_ || !active_) {
+            return;
+        }
+        if (download_.get() == download.get()) {
+            download_.reset();
+        }
+        if (!cancelled_ && active_) {
+            if (!success) {
+                callback = CompleteLocked(completed_playback_id);
+            } else {
+                http_finished_ = true;
+                if (playback_drained_) {
+                    callback = CompleteLocked(completed_playback_id);
+                    report_success = true;
+                }
+            }
+        }
+    }
+    if (callback) {
+        callback(completed_playback_id, report_success);
+    }
+}
+
 void NotifyPlayer::Stop() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    cancelled_ = true;
-    active_ = false;
-    subtitles_.clear();
-    subtitle_callback_ = nullptr;
-    finished_callback_ = nullptr;
+    std::shared_ptr<Download> download;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        cancelled_ = true;
+        active_ = false;
+        subtitles_.clear();
+        subtitle_callback_ = nullptr;
+        finished_callback_ = nullptr;
+        download = download_;
+        download_.reset();
+    }
+    if (download && download->http) {
+        download->http->Cancel();
+    }
 }
 
 bool NotifyPlayer::IsActive(uint32_t playback_id) const {
@@ -88,7 +220,7 @@ bool NotifyPlayer::IsActive(uint32_t playback_id) const {
 
 bool NotifyPlayer::IsBusy() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return active_ || worker_running_;
+    return active_;
 }
 
 bool NotifyPlayer::IsCancelled(uint32_t playback_id) const {
@@ -158,127 +290,5 @@ void NotifyPlayer::OnPlaybackDrained() {
     }
     if (callback) {
         callback(playback_id, true);
-    }
-}
-
-void NotifyPlayer::WorkerEntry(void* arg) {
-    auto* player = static_cast<NotifyPlayer*>(arg);
-    player->WorkerTask();
-    vTaskDelete(nullptr);
-}
-
-void NotifyPlayer::WorkerTask() {
-    std::string audio_url;
-    uint32_t playback_id = 0;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        audio_url = audio_url_;
-        playback_id = playback_id_;
-    }
-
-    bool success = false;
-    auto http = Board::GetInstance().GetNetwork()->CreateHttp(0);
-    if (http) {
-        http->SetTimeout(kHttpTimeoutMs);
-        http->SetHeader("Accept", "audio/ogg, application/ogg");
-        http->SetHeader("Accept-Encoding", "identity");
-        auto opened = http->Open("GET", audio_url);
-        if (opened) {
-            auto status = http->GetStatusCode();
-            if (status && *status >= 200 && *status < 300 && !IsCancelled(playback_id)) {
-                auto demuxer = std::make_unique<OggDemuxer>();
-                uint32_t media_position_ms = 0;
-                bool packet_error = false;
-                demuxer->OnPacket(
-                    [this, playback_id, &media_position_ms, &packet_error](
-                        const uint8_t* data, int sample_rate, int frame_duration_ms, size_t size) {
-                        if (packet_error || IsCancelled(playback_id)) {
-                            packet_error = true;
-                            return;
-                        }
-
-                        auto packet = std::make_unique<AudioStreamPacket>();
-                        packet->sample_rate = sample_rate;
-                        packet->frame_duration = frame_duration_ms;
-                        packet->playback_id = playback_id;
-                        packet->media_position_ms = media_position_ms;
-                        packet->payload.assign(data, data + size);
-
-                        {
-                            std::lock_guard<std::mutex> lock(mutex_);
-                            if (cancelled_ || !active_ || playback_id != playback_id_) {
-                                packet_error = true;
-                                return;
-                            }
-                            playback_drained_ = false;
-                        }
-
-                        if (!audio_service_.PushPacketToDecodeQueue(std::move(packet), false)) {
-                            packet_error = true;
-                            return;
-                        }
-                        {
-                            std::lock_guard<std::mutex> lock(mutex_);
-                            stream_started_ = true;
-                        }
-                        media_position_ms += frame_duration_ms;
-                    });
-
-                std::array<char, kHttpReadBufferSize> buffer;
-                while (!packet_error && !IsCancelled(playback_id)) {
-                    auto size = http->Read(buffer.data(), buffer.size());
-                    if (!size) {
-                        ESP_LOGE(TAG, "Notification HTTP read failed: %s",
-                                 size.error().ToString().c_str());
-                        break;
-                    }
-                    if (*size == 0) {
-                        success = demuxer->Finish();
-                        if (!success) {
-                            ESP_LOGE(
-                                TAG,
-                                "Notification Ogg stream ended before a complete audio stream");
-                        }
-                        break;
-                    }
-                    demuxer->Process(reinterpret_cast<const uint8_t*>(buffer.data()), *size);
-                    if (demuxer->HasError()) {
-                        packet_error = true;
-                    }
-                }
-            } else if (!status) {
-                ESP_LOGE(TAG, "Notification HTTP status failed: %s",
-                         status.error().ToString().c_str());
-            } else {
-                ESP_LOGE(TAG, "Notification HTTP request returned status %d", *status);
-            }
-        } else {
-            ESP_LOGE(TAG, "Failed to open notification HTTP request: %s",
-                     opened.error().ToString().c_str());
-        }
-        http->Close();
-        http.reset();
-    }
-
-    FinishedCallback callback;
-    uint32_t completed_playback_id = 0;
-    bool report_success = false;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        worker_running_ = false;
-        if (!cancelled_ && active_ && playback_id == playback_id_) {
-            if (!success) {
-                callback = CompleteLocked(completed_playback_id);
-            } else {
-                http_finished_ = true;
-                if (playback_drained_) {
-                    callback = CompleteLocked(completed_playback_id);
-                    report_success = true;
-                }
-            }
-        }
-    }
-    if (callback) {
-        callback(completed_playback_id, report_success);
     }
 }

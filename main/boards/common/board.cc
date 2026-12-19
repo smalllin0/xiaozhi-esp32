@@ -2,7 +2,7 @@
 #include "assets/lang_config.h"
 #include "display/display.h"
 #include "my_nvs.h"
-#include "system_info.h"
+#include "my_sysInfo.h"
 
 #include <esp_chip_info.h>
 #include <esp_log.h>

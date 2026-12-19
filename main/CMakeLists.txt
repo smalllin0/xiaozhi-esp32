@@ -35,7 +35,6 @@ set(SOURCES "audio/audio_codec.cc"
             "net/wifi_network.cc"
             "mcp_server.cc"
             "mcp_tools.cc"
-            "system_info.cc"
             "application.cc"
             "ota.cc"
             "device_state_machine.cc"
@@ -313,7 +312,7 @@ idf_component_register(SRCS ${SOURCES}
                         smallin__my-asynctcp
                         smallin__my-asyncwebserver
                         smallin__my-asyncudp
-                        smallin__my-mqtt
+                        my-mqtt
                         ${MAIN_PRIV_REQUIRES_EXTRA}
                     )
 

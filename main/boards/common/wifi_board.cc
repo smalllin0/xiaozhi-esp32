@@ -4,7 +4,7 @@
 #include "application.h"
 #include "my_wifi.h"
 #include "net/wifi_network.h"
-#include "system_info.h"
+#include "my_sysInfo.h"
 #include "assets/lang_config.h"
 
 #include <freertos/FreeRTOS.h>

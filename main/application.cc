@@ -8,7 +8,7 @@
 #include "mcp_server.h"
 #include "mqtt_protocol.h"
 #include "my_nvs.h"
-#include "system_info.h"
+#include "my_sysInfo.h"
 #include "text_glyph_payload.h"
 #include "websocket_protocol.h"
 
@@ -774,7 +774,7 @@ void Application::InitializeProtocol() {
         }
     });
 
-    protocol_->Start();
+    protocol_->StartAsync(nullptr);
 }
 
 void Application::ShowActivationCode(const std::string& code, const std::string& message) {
@@ -882,73 +882,25 @@ void Application::ContinueOpenAudioChannel(ListeningMode mode) {
     board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
 
     if (!protocol_->IsAudioChannelOpened()) {
-        // OpenAudioChannel() 会阻塞等待服务器的 hello。它不能在共享的
-        // MyBackground 线程上执行：hello 的发布命令和收包扫描都排在同一个
-        // 后台队列里，阻塞等待会把它们一起堵住，直到 10s 超时。
-        if (!OpenAudioChannelAsync([this, mode]() { SetListeningMode(mode); })) {
-            // Return to idle so the device is not stuck in the connecting
-            // state (not every failure path reports a network error)
-            SetDeviceState(kDeviceStateIdle);
-        }
+        protocol_->OpenAudioChannelAsync([this, mode](const OpResult& result) {
+            Schedule([this, mode, result]() {
+                if (!result.ok) {
+                    SetDeviceState(kDeviceStateIdle);
+                    return;
+                }
+                if (GetDeviceState() != kDeviceStateConnecting) {
+                    if (protocol_) {
+                        protocol_->CloseAudioChannel();
+                    }
+                    return;
+                }
+                SetListeningMode(mode);
+            });
+        });
         return;
     }
 
     SetListeningMode(mode);
-}
-
-namespace {
-struct AudioChannelOpenContext {
-    Application* app;
-    std::function<void()> on_opened;
-};
-}  // namespace
-
-bool Application::OpenAudioChannelAsync(std::function<void()> on_opened) {
-    bool expected = false;
-    if (!open_audio_channel_in_progress_.compare_exchange_strong(expected, true)) {
-        // 已有一次打开流程在进行，结果由它统一回投递
-        return true;
-    }
-    auto* ctx = new (std::nothrow) AudioChannelOpenContext{this, std::move(on_opened)};
-    if (ctx == nullptr) {
-        open_audio_channel_in_progress_.store(false, std::memory_order_release);
-        return false;
-    }
-    if (xTaskCreate(&Application::OpenAudioChannelTask, "audio_open", 8192, ctx, 2, nullptr) !=
-        pdPASS) {
-        open_audio_channel_in_progress_.store(false, std::memory_order_release);
-        delete ctx;
-        return false;
-    }
-    return true;
-}
-
-void Application::OpenAudioChannelTask(void* arg) {
-    auto* ctx = static_cast<AudioChannelOpenContext*>(arg);
-    Application* app = ctx->app;
-    bool opened = false;
-    if (app->protocol_) {
-        opened = app->protocol_->OpenAudioChannel();
-    }
-    auto on_opened = std::move(ctx->on_opened);
-    delete ctx;
-    app->open_audio_channel_in_progress_.store(false, std::memory_order_release);
-    app->Schedule([app, opened, on_opened = std::move(on_opened)]() mutable {
-        if (!opened) {
-            app->SetDeviceState(kDeviceStateIdle);
-            return;
-        }
-        if (app->GetDeviceState() != kDeviceStateConnecting) {
-            if (app->protocol_) {
-                app->protocol_->CloseAudioChannel();
-            }
-            return;
-        }
-        if (on_opened) {
-            on_opened();
-        }
-    });
-    vTaskDelete(nullptr);
 }
 
 void Application::HandleStartListeningEvent() {
@@ -1094,13 +1046,21 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
     };
 
     if (!protocol_->IsAudioChannelOpened()) {
-        // 同 ContinueOpenAudioChannel：阻塞等待 hello 必须离开 MyBackground 线程
-        if (!OpenAudioChannelAsync(proceed)) {
-            // Return to idle so the device is not stuck in the connecting
-            // state (not every failure path reports a network error), and
-            // wake word detection is re-enabled by the idle state handler.
-            SetDeviceState(kDeviceStateIdle);
-        }
+        protocol_->OpenAudioChannelAsync([this, proceed](const OpResult& result) {
+            Schedule([this, proceed, result]() {
+                if (!result.ok) {
+                    SetDeviceState(kDeviceStateIdle);
+                    return;
+                }
+                if (GetDeviceState() != kDeviceStateConnecting) {
+                    if (protocol_) {
+                        protocol_->CloseAudioChannel();
+                    }
+                    return;
+                }
+                proceed();
+            });
+        });
         return;
     }
     proceed();
@@ -1572,6 +1532,9 @@ void Application::ResetProtocol() {
             protocol_->CloseAudioChannel();
         }
         // Reset protocol
+        if (protocol_) {
+            protocol_->CancelAllOperations(true);
+        }
         protocol_.reset();
     });
 }

@@ -13,19 +13,19 @@
 #include <string>
 
 enum class NetworkErrc {
-    InvalidArgument,
-    NotInitialized,
-    Timeout,
-    DnsFailed,
-    ConnectFailed,
-    TlsFailed,
-    ProtocolError,
-    ServerDisconnected,
-    NetworkUnavailable,
-    TransmitFailed,
-    ReceiveFailed,
-    HttpFailed,
-    Unknown,
+    InvalidArgument,    // 参数错误。
+    NotInitialized,     // 未初始化。
+    Timeout,            // 超时。
+    DnsFailed,          // DNS 解析失败。
+    ConnectFailed,      // 连接失败。
+    TlsFailed,          // TLS 握手失败。
+    ProtocolError,      // 协议错误。
+    ServerDisconnected, // 服务器断开连接。
+    NetworkUnavailable, // 网络不可用。
+    TransmitFailed,     // 发送失败。
+    ReceiveFailed,      // 接收失败。
+    HttpFailed,         // HTTP 请求失败。
+    Unknown,            // 未知错误。
 };
 
 class NetworkError {
@@ -65,6 +65,8 @@ inline bool operator==(const NetworkError& a, const NetworkError& b) {
 
 inline bool operator!=(const NetworkError& a, const NetworkError& b) { return !(a == b); }
 
+/// @brief 网络结果封装
+/// @tparam T，期望结果；错误时返回统一的NetworkError
 template <typename T = void>
 using NetworkResult = std::expected<T, NetworkError>;
 

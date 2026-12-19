@@ -2,37 +2,39 @@
 #define NETX_MQTT_CLIENT_H
 
 #include <atomic>
+#include <memory>
+#include <mutex>
 #include <string>
-
-#include <freertos/FreeRTOS.h>
-#include <freertos/semphr.h>
 
 #include "my_mqtt.h"
 #include "net/network_interface.h"
 
-/// @brief 基于 my-mqtt（my::MqttClient）的 MQTT 适配层
+/// @brief 基于 my-mqtt 0.5.0（my::MqttClient）的 MQTT 适配层
 ///
-/// 【与 my-mqtt 的分工】
+/// 【与组件的分工】
 ///   my::MqttClient 自己负责 MQTT 3.1.1 的状态机（CONNECT/CONNACK、QoS0/1/2、
-///   遗嘱、断线退避重连），这里只做三件事：
+///   遗嘱、断线退避重连）；Events 是 std::function，回调都在 MyBackground 线程。
+///   本层只做三件事：
 ///     1. 把域名解析成 IPv4（组件要求上层先解析）；
 ///     2. 按端口判断要不要走 TLS（8883 / 443），SNI 用原域名；
-///     3. 把组件的事件回调翻译成本工程的 Mqtt 接口。
+///     3. 把组件事件翻译成本工程的 Mqtt 接口。
 ///
 /// 【线程模型】
-///   组件回调都在 MyBackground 后台线程；Connect() 在调用线程上等 CONNACK
-///   （最多 10s），所以不要在后台线程调用 Connect()。
-class MqttClient : public Mqtt {
+///   - 连接走 ConnectAsync()：DNS 解析放到一个短 task（getaddrinfo 阻塞），
+///     完成后投递回 bg 调 Begin()；连接结果由组件的一次性 on_connect_done 回调交付，
+///     全程无等待、无常驻 task。
+///   - 组件回调都在 bg 线程执行，不要在其中做阻塞操作。
+class MqttClient : public Mqtt, public std::enable_shared_from_this<MqttClient> {
 public:
     MqttClient();
     ~MqttClient() override;
 
-    MqttClient(const MqttClient&) = delete;
+    MqttClient(const MqttClient&)            = delete;
     MqttClient& operator=(const MqttClient&) = delete;
 
-    NetworkResult<> Connect(const std::string broker_address, int broker_port,
-                            const std::string client_id, const std::string username,
-                            const std::string password) override;
+    void ConnectAsync(const std::string broker_address, int broker_port,
+                      const std::string client_id, const std::string username,
+                      const std::string password, MqttEvents events, ConnectDone done) override;
     void Disconnect() override;
 
     bool Publish(const std::string topic, const std::string payload, int qos = 0) override;
@@ -40,27 +42,50 @@ public:
     bool Unsubscribe(const std::string topic) override;
     bool IsConnected() override;
 
-    void OnConnected(std::function<void()> callback) override;
-    void OnDisconnected(std::function<void()> callback) override;
-    void OnMessage(
-        std::function<void(const std::string& topic, const std::string& payload)> callback) override;
-    void OnError(std::function<void(const std::string& error)> callback) override;
-
 private:
-    static void StateThunk(void* ctx, my::MqttClient::State state);
-    static void ConnackThunk(void* ctx, bool accepted, uint8_t code);
-    static void MessageThunk(void* ctx, const char* topic, const uint8_t* payload, size_t len);
-    static void ErrorThunk(void* ctx, const char* message);
+    /// @brief 一次连接尝试的一次性收口：on_connect_done / Begin 失败 / Disconnect 都只通知一次
+    struct ConnectWait {
+        ConnectDone done;
+        bool fired{false};
+
+        void Fire(const NetworkError& e) {
+            if (fired) {
+                return;
+            }
+            fired = true;
+            if (done) {
+                done(e);
+            }
+        }
+    };
+    using WaitPtr = std::shared_ptr<ConnectWait>;
+
+    /// @brief DNS task 的参数；task 结束后所有权转给 RunBegin / FreeBegin
+    struct ConnectCtx {
+        std::shared_ptr<MqttClient> self;
+        std::string host;               // 原域名，TLS 的 SNI / 证书名
+        std::string ip;                 // DNS 解析结果
+        int port{1883};
+        std::string client_id;
+        std::string username;
+        std::string password;
+        MqttEvents events;
+        ConnectDone done;
+        NetworkError error;
+    };
+
+    static void DnsTaskFn(void* arg);   // task：DNS + 字段校验，投递回 bg
+    static bool RunBegin(void* arg);    // bg：组装 Config/Events 并 Begin
+    static void FreeBegin(void* arg);   // bg 投递失败时收口
+    void BeginOnBackground(ConnectCtx& ctx);
 
     my::MqttClient client_;
-    SemaphoreHandle_t state_sem_{nullptr};
     std::atomic<bool> connected_{false};
     std::atomic<bool> disconnect_reported_{true};
+    std::mutex wait_mutex_;
+    WaitPtr pending_wait_;
 
-    std::function<void()> on_connected_;
-    std::function<void()> on_disconnected_;
-    std::function<void(const std::string&, const std::string&)> on_message_;
-    std::function<void(const std::string&)> on_error_;
+    MqttEvents events_;                 // 连接事件
 };
 
 #endif  // NETX_MQTT_CLIENT_H

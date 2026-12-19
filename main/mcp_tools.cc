@@ -5,8 +5,12 @@
 #include <nvs.h>
 
 #include <algorithm>
+#include <cstring>
+#include <functional>
 #include <iterator>
+#include <memory>
 
+#include "aw/AsyncHttpClient.h"
 #include "application.h"
 #include "board.h"
 #include "display.h"
@@ -40,57 +44,129 @@ std::string LoadTavilyApiKey() {
     return error == ESP_OK && IsValidTavilyApiKey(key) ? key : "";
 }
 
-ToolResult SearchTavily(const PropertyList& properties) {
+// 异步 HTTP 请求：在 MyBackground 上发起，响应体流式收集到有上限的 buffer，
+// 结束时通过 done 回调交回（同为 MyBackground 线程）。不阻塞调用方。
+struct AsyncFetchResult {
+    bool success{false};
+    int status{0};
+    std::string body;
+    std::string error;
+};
+using AsyncFetchDone = std::function<void(AsyncFetchResult)>;
+
+void AsyncFetchRequest(const aw::HttpClientRequest& request, int timeout_ms, size_t max_body,
+                       AsyncFetchDone done) {
+    aw::HttpClientConfig config;
+    config.timeout_ms = timeout_ms;
+    config.max_body_bytes = max_body;
+    config.max_buffered_bytes = max_body;
+
+    // 用 shared_ptr 保活客户端与状态到回调触发；回调在 MyBackground 上串行派发，
+    // 不需要额外加锁。finished 防止 kDone/kError 重复回调。
+    struct Session {
+        aw::AsyncHttpClient client;
+        AsyncFetchDone done;
+        std::string body;
+        int status{0};
+        bool finished{false};
+    };
+    auto session = std::make_shared<Session>();
+    session->client.SetConfig(config);
+    session->done = std::move(done);
+
+    session->client.Start(request, [session](const aw::AsyncHttpClientEvent& ev) {
+        if (session->finished) return;
+        switch (ev.type) {
+            case aw::AsyncHttpClientEvent::Type::kHead:
+                session->status = ev.head.status_code;
+                break;
+            case aw::AsyncHttpClientEvent::Type::kBody:
+                if (ev.data == nullptr || ev.len == 0) break;
+                if (session->body.size() + ev.len > session->client.GetConfig().max_buffered_bytes) {
+                    session->finished = true;
+                    session->client.Cancel();
+                    auto callback = std::move(session->done);
+                    callback({false, session->status, {},
+                              "response body exceeds " + std::to_string(session->client.GetConfig().max_buffered_bytes) + " bytes"});
+                } else {
+                    session->body.append(reinterpret_cast<const char*>(ev.data), ev.len);
+                }
+                break;
+            case aw::AsyncHttpClientEvent::Type::kError: {
+                session->finished = true;
+                auto callback = std::move(session->done);
+                callback({false, session->status, {},
+                          ev.message.empty() ? aw::HttpClientErrorToString(ev.error) : ev.message});
+                break;
+            }
+            case aw::AsyncHttpClientEvent::Type::kDone: {
+                session->finished = true;
+                auto callback = std::move(session->done);
+                callback({true, session->status, std::move(session->body), {}});
+                break;
+            }
+        }
+    });
+}
+
+void SearchTavilyAsync(const PropertyList& properties, ToolDone done) {
     auto key = LoadTavilyApiKey();
     if (key.empty()) {
-        return std::unexpected("Tavily API key has been cleared");
+        done(std::unexpected("Tavily API key has been cleared"));
+        return;
     }
     auto query = properties["query"].value<std::string>();
     if (query.find_first_not_of(" \t\r\n") == std::string::npos) {
-        return std::unexpected("Enter a search query");
+        done(std::unexpected("Enter a search query"));
+        return;
     }
 
     CJsonUniquePtr request(cJSON_CreateObject());
     if (!request || !cJSON_AddStringToObject(request.get(), "query", query.c_str()) ||
         !cJSON_AddNumberToObject(request.get(), "max_results", 3) ||
         !cJSON_AddBoolToObject(request.get(), "include_answer", true)) {
-        return std::unexpected("Could not create Tavily request");
+        done(std::unexpected("Could not create Tavily request"));
+        return;
     }
     CJsonStringUniquePtr body(cJSON_PrintUnformatted(request.get()));
     if (!body) {
-        return std::unexpected("Could not encode Tavily request");
+        done(std::unexpected("Could not encode Tavily request"));
+        return;
     }
 
-    auto network = Board::GetInstance().GetNetwork();
-    auto http = network ? network->CreateHttp(4) : nullptr;
-    if (!http) {
-        return std::unexpected("Network unavailable");
-    }
-    http->SetTimeout(8000);
-    http->SetHeader("Content-Type", "application/json");
-    http->SetHeader("Authorization", "Bearer " + key);
-    http->SetContent(std::string(body.get()));
-    if (auto opened = http->Open("POST", "https://api.tavily.com/search"); !opened) {
-        return std::unexpected("Could not connect to Tavily: " + opened.error().ToString());
-    }
+    aw::HttpClientRequest req;
+    req.method = "POST";
+    req.url = "https://api.tavily.com/search";
+    req.body_mode = aw::HttpClientBodyMode::kFixed;
+    req.body = body.get();
+    req.headers.push_back({"Content-Type", "application/json"});
+    req.headers.push_back({"Authorization", "Bearer " + key});
 
-    auto status = http->GetStatusCode();
-    if (!status) {
-        return std::unexpected("Could not read Tavily status: " + status.error().ToString());
-    }
-    if (*status != 200) {
-        return std::unexpected("Tavily returned HTTP " + std::to_string(*status));
-    }
-    auto response = ReadBounded(*http, kMaxWebSearchResponseBytes);
-    http->Close();
-    if (!response) {
-        return std::unexpected(std::move(response.error()));
-    }
-    auto result = FormatWebSearchResults(*response, query);
-    if (!result) {
-        return std::unexpected(std::move(result.error()));
-    }
-    return std::move(*result);
+    auto captured_query = query;
+    AsyncFetchRequest(req, 8000, kMaxWebSearchResponseBytes,
+                      [done = std::move(done), query = std::move(captured_query)](
+                          AsyncFetchResult result) {
+                          if (!result.success) {
+                              if (result.status != 0 && result.status != 200) {
+                                  done(std::unexpected("Tavily returned HTTP " +
+                                                       std::to_string(result.status)));
+                              } else {
+                                  done(std::unexpected("Tavily request failed: " + result.error));
+                              }
+                              return;
+                          }
+                          if (result.status != 200) {
+                              done(std::unexpected("Tavily returned HTTP " +
+                                                   std::to_string(result.status)));
+                              return;
+                          }
+                          auto formatted = FormatWebSearchResults(result.body, query);
+                          if (!formatted) {
+                              done(std::unexpected(std::move(formatted.error())));
+                              return;
+                          }
+                          done(std::move(*formatted));
+                      });
 }
 
 void SetTavilyToolEnabled(McpServer& server, bool enabled) {
@@ -102,7 +178,10 @@ void SetTavilyToolEnabled(McpServer& server, bool enabled) {
         kTavilyToolName,
         "Search the web from this device using the configured Tavily account. "
         "Provide a concise search query. Returns an answer and source URLs with snippets.",
-        PropertyList({Property("query", kPropertyTypeString).SetMaxLength(400)}), SearchTavily);
+        PropertyList({Property("query", kPropertyTypeString).SetMaxLength(400)}),
+        [](const PropertyList& properties, const McpRequestContext&, ToolDone done) {
+            SearchTavilyAsync(properties, std::move(done));
+        });
 }
 
 }  // namespace
@@ -313,133 +392,100 @@ void McpServer::AddUserOnlyTools() {
             "self.screen.snapshot", "Snapshot the screen and upload it to a specific URL",
             PropertyList({Property("url", kPropertyTypeString),
                           Property("quality", kPropertyTypeInteger, 80, 1, 100)}),
-            [display](const PropertyList& properties) -> ToolResult {
+            [display](const PropertyList& properties, const McpRequestContext&,
+                      ToolDone done) {
                 auto url = properties["url"].value<std::string>();
                 auto quality = properties["quality"].value<int>();
 
                 std::string jpeg_data;
                 if (!display->SnapshotToJpeg(jpeg_data, quality)) {
-                    return std::unexpected("Failed to snapshot screen");
+                    done(std::unexpected("Failed to snapshot screen"));
+                    return;
                 }
 
                 ESP_LOGI(TAG, "Upload snapshot %u bytes to %s", jpeg_data.size(), url.c_str());
 
-                // 构造multipart/form-data请求体
-                std::string boundary = "----ESP32_SCREEN_SNAPSHOT_BOUNDARY";
-
-                auto http = Board::GetInstance().GetNetwork()->CreateHttp(3);
-                http->SetHeader("Content-Type", "multipart/form-data; boundary=" + boundary);
-                if (auto opened = http->Open("POST", url); !opened) {
-                    return std::unexpected("Failed to open URL: " + url + " (" +
-                                           opened.error().ToString() + ")");
-                }
-                auto write_or_fail = [&http](const char* data,
-                                             size_t size) -> std::optional<std::string> {
-                    if (auto written = http->Write(data, size); !written) {
-                        return written.error().ToString();
-                    }
-                    return std::nullopt;
-                };
-                {
-                    // 文件字段头部
-                    std::string file_header;
-                    file_header += "--" + boundary + "\r\n";
-                    file_header +=
-                        "Content-Disposition: form-data; name=\"file\"; "
+                // 一次性构造 multipart/form-data 主体，用固定长度发出。
+                // 异步客户端的 WriteBody 要等底层连接建立才可用，不能边建边写。
+                const std::string boundary = "----ESP32_SCREEN_SNAPSHOT_BOUNDARY";
+                std::string body;
+                body += "--" + boundary + "\r\n";
+                body += "Content-Disposition: form-data; name=\"file\"; "
                         "filename=\"screenshot.jpg\"\r\n";
-                    file_header += "Content-Type: image/jpeg\r\n";
-                    file_header += "\r\n";
-                    if (auto error = write_or_fail(file_header.c_str(), file_header.size());
-                        error) {
-                        http->Close();
-                        return std::unexpected("Failed to upload screenshot: " + *error);
-                    }
-                }
+                body += "Content-Type: image/jpeg\r\n\r\n";
+                body += jpeg_data;
+                body += "\r\n--" + boundary + "--\r\n";
 
-                // JPEG数据
-                if (auto error = write_or_fail((const char*)jpeg_data.data(), jpeg_data.size());
-                    error) {
-                    http->Close();
-                    return std::unexpected("Failed to upload screenshot: " + *error);
-                }
+                aw::HttpClientRequest req;
+                req.method = "POST";
+                req.url = url;
+                req.body_mode = aw::HttpClientBodyMode::kFixed;
+                req.body = std::move(body);
+                req.headers.push_back(
+                    {"Content-Type", "multipart/form-data; boundary=" + boundary});
 
-                {
-                    // multipart尾部
-                    std::string multipart_footer;
-                    multipart_footer += "\r\n--" + boundary + "--\r\n";
-                    if (auto error =
-                            write_or_fail(multipart_footer.c_str(), multipart_footer.size());
-                        error) {
-                        http->Close();
-                        return std::unexpected("Failed to upload screenshot: " + *error);
-                    }
-                }
-                if (auto error = write_or_fail("", 0); error) {
-                    http->Close();
-                    return std::unexpected("Failed to upload screenshot: " + *error);
-                }
-
-                auto upload_status = http->GetStatusCode();
-                if (!upload_status) {
-                    return std::unexpected(upload_status.error().ToString());
-                }
-                if (*upload_status != 200) {
-                    return std::unexpected("Unexpected status code: " +
-                                           std::to_string(*upload_status));
-                }
-                std::string result = http->ReadAll();
-                http->Close();
-                ESP_LOGI(TAG, "Snapshot screen result: %s", result.c_str());
-                return true;
+                AsyncFetchRequest(req, 10000, 16 * 1024,
+                                  [done = std::move(done)](AsyncFetchResult result) {
+                                      if (!result.success) {
+                                          done(std::unexpected("Failed to upload screenshot: " +
+                                                               result.error));
+                                          return;
+                                      }
+                                      if (result.status != 200) {
+                                          done(std::unexpected("Unexpected status code: " +
+                                                               std::to_string(result.status)));
+                                          return;
+                                      }
+                                      ESP_LOGI(TAG, "Snapshot screen result: %s",
+                                               result.body.c_str());
+                                      done(true);
+                                  });
             });
 
         AddUserOnlyTool(
             "self.screen.preview_image", "Preview an image on the screen",
             PropertyList({Property("url", kPropertyTypeString)}),
-            [display](const PropertyList& properties) -> ToolResult {
+            [display](const PropertyList& properties, const McpRequestContext&,
+                      ToolDone done) {
                 auto url = properties["url"].value<std::string>();
-                auto http = Board::GetInstance().GetNetwork()->CreateHttp(3);
 
-                if (auto opened = http->Open("GET", url); !opened) {
-                    return std::unexpected("Failed to open URL: " + url + " (" +
-                                           opened.error().ToString() + ")");
-                }
-                auto status_code = http->GetStatusCode();
-                if (!status_code) {
-                    return std::unexpected(status_code.error().ToString());
-                }
-                if (*status_code != 200) {
-                    return std::unexpected("Unexpected status code: " +
-                                           std::to_string(*status_code));
-                }
+                aw::HttpClientRequest req;
+                req.method = "GET";
+                req.url = url;
 
-                size_t content_length = http->GetBodyLength();
-                using BufferPtr = std::unique_ptr<char, decltype(&heap_caps_free)>;
-                BufferPtr data(
-                    static_cast<char*>(heap_caps_malloc(content_length, MALLOC_CAP_8BIT)),
-                    heap_caps_free);
-                if (data == nullptr) {
-                    return std::unexpected("Failed to allocate memory for image: " + url);
-                }
-                size_t total_read = 0;
-                while (total_read < content_length) {
-                    auto ret = http->Read(data.get() + total_read, content_length - total_read);
-                    if (!ret) {
-                        return std::unexpected("Failed to download image: " + url);
-                    }
-                    if (*ret == 0) {
-                        break;
-                    }
-                    total_read += *ret;
-                }
-                http->Close();
-
-                auto image = std::make_unique<LvglAllocatedImage>(data.release(), total_read);
-                if (!image->IsValid()) {
-                    return std::unexpected("Downloaded image is invalid: " + url);
-                }
-                display->SetPreviewImage(std::move(image));
-                return true;
+                // 图片数据仍在 std::string 里（PSRAM/堆由 std::string 管理），成功后
+                // 复制到 heap_caps 缓冲再交给 LvglAllocatedImage 接管所有权。
+                constexpr size_t kMaxImageBytes = 4 * 1024 * 1024;
+                AsyncFetchRequest(req, 10000, kMaxImageBytes,
+                                  [display, url, done = std::move(done)](
+                                      AsyncFetchResult result) {
+                                      if (!result.success) {
+                                          done(std::unexpected("Failed to download image: " + url +
+                                                               " (" + result.error + ")"));
+                                          return;
+                                      }
+                                      if (result.status != 200) {
+                                          done(std::unexpected("Unexpected status code: " +
+                                                               std::to_string(result.status)));
+                                          return;
+                                      }
+                                      auto* buffer = static_cast<uint8_t*>(
+                                          heap_caps_malloc(result.body.size(), MALLOC_CAP_8BIT));
+                                      if (buffer == nullptr) {
+                                          done(std::unexpected("Failed to allocate memory for image: " +
+                                                               url));
+                                          return;
+                                      }
+                                      std::memcpy(buffer, result.body.data(), result.body.size());
+                                      auto image = std::make_unique<LvglAllocatedImage>(
+                                          buffer, result.body.size());
+                                      if (!image->IsValid()) {
+                                          done(std::unexpected("Downloaded image is invalid: " + url));
+                                          return;
+                                      }
+                                      display->SetPreviewImage(std::move(image));
+                                      done(true);
+                                  });
             });
 #endif  // CONFIG_LV_USE_SNAPSHOT
     }
