@@ -131,8 +131,16 @@ endif()
 file(GLOB BOARD_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/boards/${BOARD_DIR}/*.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/boards/${BOARD_DIR}/*.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/boards/${BOARD_DIR}/mcp_tools/*.cc
 )
 list(APPEND SOURCES ${BOARD_SOURCES})
+
+# 板级源文件原来靠「同目录 #include "xxx.h"」解析兄弟头文件；mcp_tools/ 子目录里的
+# 工具实现也要 include 板根目录的 sd_card.h / backlight.h 等，故显式加入 include path。
+list(APPEND INCLUDE_DIRS
+    ${CMAKE_CURRENT_SOURCE_DIR}/boards/${BOARD_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/boards/${BOARD_DIR}/mcp_tools
+)
 
 # Select one audio engine for each chip family
 if(CONFIG_IDF_TARGET_ESP32S3 OR CONFIG_IDF_TARGET_ESP32P4 OR CONFIG_IDF_TARGET_ESP32S31)

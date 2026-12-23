@@ -14,6 +14,7 @@
 #include "application.h"
 #include "board.h"
 #include "display.h"
+#include "net/http_client.h"
 #include "lvgl_image.h"
 #include "lvgl_theme.h"
 #include "mcp_server.h"
@@ -60,21 +61,23 @@ void AsyncFetchRequest(const aw::HttpClientRequest& request, int timeout_ms, siz
     config.timeout_ms = timeout_ms;
     config.max_body_bytes = max_body;
     config.max_buffered_bytes = max_body;
+    config.keep_alive = true;
+    config.keep_alive_idle_ms = netx::kHttpKeepAliveIdleMs;
 
-    // 用 shared_ptr 保活客户端与状态到回调触发；回调在 MyBackground 上串行派发，
-    // 不需要额外加锁。finished 防止 kDone/kError 重复回调。
+    // client 来自共享池：同一 host + 同一配置的下一条请求直接复用 TCP/TLS 连接。
+    // session 保活单次请求的回调状态；finished 防止 kDone/kError 重复回调。
     struct Session {
-        aw::AsyncHttpClient client;
+        std::shared_ptr<aw::AsyncHttpClient> client;
         AsyncFetchDone done;
         std::string body;
         int status{0};
         bool finished{false};
     };
     auto session = std::make_shared<Session>();
-    session->client.SetConfig(config);
+    session->client = netx::AcquireHttpClient(request.url, config);
     session->done = std::move(done);
 
-    session->client.Start(request, [session](const aw::AsyncHttpClientEvent& ev) {
+    const bool started = session->client->Start(request, [session](const aw::AsyncHttpClientEvent& ev) {
         if (session->finished) return;
         switch (ev.type) {
             case aw::AsyncHttpClientEvent::Type::kHead:
@@ -82,12 +85,12 @@ void AsyncFetchRequest(const aw::HttpClientRequest& request, int timeout_ms, siz
                 break;
             case aw::AsyncHttpClientEvent::Type::kBody:
                 if (ev.data == nullptr || ev.len == 0) break;
-                if (session->body.size() + ev.len > session->client.GetConfig().max_buffered_bytes) {
+                if (session->body.size() + ev.len > session->client->GetConfig().max_buffered_bytes) {
                     session->finished = true;
-                    session->client.Cancel();
+                    session->client->Cancel();
                     auto callback = std::move(session->done);
                     callback({false, session->status, {},
-                              "response body exceeds " + std::to_string(session->client.GetConfig().max_buffered_bytes) + " bytes"});
+                              "response body exceeds " + std::to_string(session->client->GetConfig().max_buffered_bytes) + " bytes"});
                 } else {
                     session->body.append(reinterpret_cast<const char*>(ev.data), ev.len);
                 }
@@ -107,6 +110,11 @@ void AsyncFetchRequest(const aw::HttpClientRequest& request, int timeout_ms, siz
             }
         }
     });
+    if (!started) {
+        const auto error = session->client->LastError();
+        auto callback = std::move(session->done);
+        callback({false, 0, {}, aw::HttpClientErrorToString(error)});
+    }
 }
 
 void SearchTavilyAsync(const PropertyList& properties, ToolDone done) {

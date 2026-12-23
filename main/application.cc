@@ -28,8 +28,6 @@ portMUX_TYPE BgLock::mux = portMUX_INITIALIZER_UNLOCKED;
 #define TAG "Application"
 
 Application::Application() : notify_player_(audio_service_) {
-    event_group_ = xEventGroupCreate();
-
 #if CONFIG_USE_DEVICE_AEC && CONFIG_USE_SERVER_AEC
 #error "CONFIG_USE_DEVICE_AEC and CONFIG_USE_SERVER_AEC cannot be enabled at the same time"
 #elif CONFIG_USE_DEVICE_AEC
@@ -42,9 +40,8 @@ Application::Application() : notify_player_(audio_service_) {
 
     esp_timer_create_args_t clock_timer_args = {.callback =
                                                     [](void* arg) {
-                                                        Application* app = (Application*)arg;
-                                                        xEventGroupSetBits(app->event_group_,
-                                                                           MAIN_EVENT_CLOCK_TICK);
+                                                        auto* app = static_cast<Application*>(arg);
+                                                        app->Pend(MAIN_EVENT_CLOCK_TICK);
                                                     },
                                                 .arg = this,
                                                 .dispatch_method = ESP_TIMER_TASK,
@@ -63,7 +60,6 @@ Application::~Application() {
         esp_timer_stop(startup_wake_word_hint_timer_);
         esp_timer_delete(startup_wake_word_hint_timer_);
     }
-    vEventGroupDelete(event_group_);
 }
 
 bool Application::SetDeviceState(DeviceState state) { return state_machine_.TransitionTo(state); }
@@ -87,16 +83,16 @@ void Application::Initialize() {
 
     AudioServiceCallbacks callbacks;
     callbacks.on_send_queue_available = [this]() {
-        xEventGroupSetBits(event_group_, MAIN_EVENT_SEND_AUDIO);
+        Pend(MAIN_EVENT_SEND_AUDIO);
     };
     callbacks.on_wake_word_detected = [this](const std::string& wake_word) {
-        xEventGroupSetBits(event_group_, MAIN_EVENT_WAKE_WORD_DETECTED);
+        Pend(MAIN_EVENT_WAKE_WORD_DETECTED);
     };
     callbacks.on_vad_change = [this](bool speaking) {
-        xEventGroupSetBits(event_group_, MAIN_EVENT_VAD_CHANGE);
+        Pend(MAIN_EVENT_VAD_CHANGE);
     };
     callbacks.on_playback_drained = [this]() {
-        xEventGroupSetBits(event_group_, MAIN_EVENT_PLAYBACK_DRAINED);
+        Pend(MAIN_EVENT_PLAYBACK_DRAINED);
     };
     callbacks.on_playback_progress = [this](uint32_t playback_id, uint32_t media_position_ms) {
         notify_player_.OnPlaybackProgress(playback_id, media_position_ms);
@@ -114,7 +110,7 @@ void Application::Initialize() {
 
     // Add state change listeners
     state_machine_.AddStateChangeListener([this](DeviceState old_state, DeviceState new_state) {
-        xEventGroupSetBits(event_group_, MAIN_EVENT_STATE_CHANGED);
+        Pend(MAIN_EVENT_STATE_CHANGED);
     });
 
     // Start the clock timer to update the status bar
@@ -137,7 +133,7 @@ void Application::Initialize() {
         switch (event) {
             case NetworkEvent::Scanning:
                 display->ShowNotification(Lang::Strings::SCANNING_WIFI, 30000);
-                xEventGroupSetBits(event_group_, MAIN_EVENT_NETWORK_DISCONNECTED);
+                Pend(MAIN_EVENT_NETWORK_DISCONNECTED);
                 break;
             case NetworkEvent::Connecting: {
                 if (data.empty()) {
@@ -156,11 +152,11 @@ void Application::Initialize() {
                 std::string msg = Lang::Strings::CONNECTED_TO;
                 msg += data;
                 display->ShowNotification(msg.c_str(), 30000);
-                xEventGroupSetBits(event_group_, MAIN_EVENT_NETWORK_CONNECTED);
+                Pend(MAIN_EVENT_NETWORK_CONNECTED);
                 break;
             }
             case NetworkEvent::Disconnected:
-                xEventGroupSetBits(event_group_, MAIN_EVENT_NETWORK_DISCONNECTED);
+                Pend(MAIN_EVENT_NETWORK_DISCONNECTED);
                 break;
             case NetworkEvent::WifiConfigModeEnter:
                 // WiFi config mode enter is handled by WifiBoard internally
@@ -197,117 +193,183 @@ void Application::Initialize() {
     display->UpdateStatusBar(true);
 }
 
-void Application::Run() {
-    // Set the priority of the main task to 10
-    vTaskPrioritySet(nullptr, 10);
+// ---------------------------------------------------------------------------
+// asynctcp 式事件泵
+//
+// 范式与 my-asynctcp 的 ConnPump 一致：
+//   - 生产者只 Pend(bits) 置位 + Wake()，绝不在自己的线程里处理事件；
+//   - 唯一消费者是 bg 上的 ScanTask：一趟 exchange(0) 取走全部 pending 位，
+//     按固定顺序分派，结尾复查决定重排；
+//   - scan_running_ 保证同一时刻只有一个扫描节点在队/在跑。
+//
+// 与 asynctcp 不同的一处：Schedule(lambda) 也并进了同一队列（scheduled_tasks_），
+// 由 ScanPass 在事件位分派之后 drain。这样 "SetDeviceState(X); Schedule(lambda)"
+// 里"先处理状态变更 / UI，后跑 lambda"的先后顺序不会因为两者分属两个任务而错乱。
+// ---------------------------------------------------------------------------
 
-    const EventBits_t ALL_EVENTS =
-        MAIN_EVENT_SEND_AUDIO | MAIN_EVENT_WAKE_WORD_DETECTED |
-        MAIN_EVENT_VAD_CHANGE | MAIN_EVENT_CLOCK_TICK | MAIN_EVENT_ERROR |
-        MAIN_EVENT_NETWORK_CONNECTED | MAIN_EVENT_NETWORK_DISCONNECTED | MAIN_EVENT_TOGGLE_CHAT |
-        MAIN_EVENT_START_LISTENING | MAIN_EVENT_STOP_LISTENING | MAIN_EVENT_ACTIVATION_DONE |
-        MAIN_EVENT_STATE_CHANGED | MAIN_EVENT_PLAYBACK_DRAINED | MAIN_EVENT_STARTUP_HINT_TIMEOUT |
-        MAIN_EVENT_PROTOCOL_PENDING;
-
-    while (true) {
-        auto bits = xEventGroupWaitBits(event_group_, ALL_EVENTS, pdTRUE, pdFALSE, portMAX_DELAY);
-
-        if (bits & MAIN_EVENT_ERROR) {
-            if (GetDeviceState() == kDeviceStateNotifying) {
-                StopNotification();
-            }
-            SetDeviceState(kDeviceStateIdle);
-            Alert(Lang::Strings::ERROR, last_error_message_.c_str(), "cancel",
-                  Lang::Sounds::OGG_EXCLAMATION);
-        }
-
-        if (bits & MAIN_EVENT_NETWORK_CONNECTED) {
-            HandleNetworkConnectedEvent();
-        }
-
-        if (bits & MAIN_EVENT_NETWORK_DISCONNECTED) {
-            HandleNetworkDisconnectedEvent();
-        }
-
-        if (bits & MAIN_EVENT_ACTIVATION_DONE) {
-            HandleActivationDoneEvent();
-        }
-
-        if (bits & MAIN_EVENT_STATE_CHANGED) {
-            HandleStateChangedEvent();
-        }
-
-        if (bits & MAIN_EVENT_PLAYBACK_DRAINED) {
-            if (audio_service_.IsPlaybackIdle()) {
-                notify_player_.OnPlaybackDrained();
-            }
-            // Deferred listening start (auto mode): the playback queue has
-            // drained, so it is now safe to enable voice processing.
-            if (pending_listening_start_ && GetDeviceState() == kDeviceStateListening &&
-                audio_service_.IsPlaybackIdle()) {
-                pending_listening_start_ = false;
-                StartListeningAudio();
-            }
-        }
-
-        if (bits & MAIN_EVENT_TOGGLE_CHAT) {
-            HandleToggleChatEvent();
-        }
-
-        if (bits & MAIN_EVENT_START_LISTENING) {
-            HandleStartListeningEvent();
-        }
-
-        if (bits & MAIN_EVENT_STOP_LISTENING) {
-            HandleStopListeningEvent();
-        }
-
-        if ((bits & MAIN_EVENT_PROTOCOL_PENDING) && protocol_) {
-            protocol_->ProcessPending();
-        }
-
-        if (bits & MAIN_EVENT_SEND_AUDIO) {
-            while (auto packet = audio_service_.PopPacketFromSendQueue()) {
-                if (protocol_ && !protocol_->SendAudio(std::move(packet))) {
-                    // Drop the remaining packets. Leaving them in the queue would
-                    // stall the Opus codec task (it waits for queue space), which in
-                    // turn deadlocks the whole audio input pipeline, as no new
-                    // MAIN_EVENT_SEND_AUDIO event would ever be triggered again.
-                    while (audio_service_.PopPacketFromSendQueue())
-                        ;
-                    break;
-                }
-            }
-        }
-
-        if (bits & MAIN_EVENT_WAKE_WORD_DETECTED) {
-            HandleWakeWordDetectedEvent();
-        }
-
-        if (bits & MAIN_EVENT_VAD_CHANGE) {
-            if (GetDeviceState() == kDeviceStateListening) {
-                auto led = Board::GetInstance().GetLed();
-                led->OnStateChanged();
-            }
-        }
-
-        if (bits & MAIN_EVENT_CLOCK_TICK) {
-            clock_ticks_++;
-            auto display = Board::GetInstance().GetDisplay();
-            display->UpdateStatusBar();
-
-            // Print debug info every 10 seconds
-            if (clock_ticks_ % 10 == 0) {
-                SystemInfo::PrintHeapStats();
-                // SystemInfo::PrintTaskList();
-                // SystemInfo::PrintTaskCpuUsage(pdMS_TO_TICKS(1000));
-            }
-        }
-        if (bits & MAIN_EVENT_STARTUP_HINT_TIMEOUT) {
-            HideStartupWakeWordHint();
-        }
-        ShowStartupWakeWordHint();
+void Application::Pend(uint32_t bits) {
+    pending_events_.fetch_or(bits, std::memory_order_acq_rel);
+    // Initialize 期间只置位不唤醒，等 Run() 开闸后统一扫描（等同原 EventGroup
+    // 累积到 Run() 才消费的语义），避免 bg 抢在 display/audio 就绪前处理事件。
+    if (pump_started_.load(std::memory_order_acquire)) {
+        Wake();
     }
+}
+
+void Application::Wake() {
+    // 已在队 or 正在跑：扫描节点结尾会复查 pending，不必另排一棒（那也是重复扫描）
+    if (scan_running_.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    // 先抢到标记再排队：节点可能在 Schedule 返回前就被 bg 跑完并析构。
+    if (!MyBackground::GetInstance().Schedule("app_scan", &Application::ScanTask, nullptr, this)) {
+        scan_running_.store(false, std::memory_order_release);
+        ESP_LOGE(TAG, "Failed to schedule app scan task");
+    }
+}
+
+bool Application::ScanTask(void* arg) {
+    auto* self = static_cast<Application*>(arg);
+    return self != nullptr && self->ScanPass();
+}
+
+bool Application::ScanPass() {
+    // 在趟首一次性取走"本趟要处理的快照"：事件位 exchange(0)，lambda 队列 swap。
+    // 处理期间新置的位 / 新入队的 lambda 都留给下一趟 —— 这保住了
+    // "SetDeviceState(X); Schedule(lambda)" 里"先处理状态变更、后跑 lambda"的顺序：
+    // 两者在同一趟中被置上，状态位这趟处理，lambda 下一趟才跑。
+    const uint32_t bits = pending_events_.exchange(0, std::memory_order_acq_rel);
+    std::deque<std::function<void()>> batch;
+    {
+        std::lock_guard<std::mutex> lock(scheduled_mutex_);
+        batch.swap(scheduled_tasks_);
+    }
+
+    // 分派顺序与原主循环逐项一致（顺序有意义：状态变更先于 UI/音频动作）。
+    if (bits & MAIN_EVENT_ERROR) {
+        if (GetDeviceState() == kDeviceStateNotifying) {
+            StopNotification();
+        }
+        SetDeviceState(kDeviceStateIdle);
+        Alert(Lang::Strings::ERROR, last_error_message_.c_str(), "cancel",
+              Lang::Sounds::OGG_EXCLAMATION);
+    }
+
+    if (bits & MAIN_EVENT_NETWORK_CONNECTED) {
+        HandleNetworkConnectedEvent();
+    }
+
+    if (bits & MAIN_EVENT_NETWORK_DISCONNECTED) {
+        HandleNetworkDisconnectedEvent();
+    }
+
+    if (bits & MAIN_EVENT_ACTIVATION_DONE) {
+        HandleActivationDoneEvent();
+    }
+
+    if (bits & MAIN_EVENT_STATE_CHANGED) {
+        HandleStateChangedEvent();
+    }
+
+    if (bits & MAIN_EVENT_PLAYBACK_DRAINED) {
+        if (audio_service_.IsPlaybackIdle()) {
+            notify_player_.OnPlaybackDrained();
+        }
+        // Deferred listening start (auto mode): the playback queue has
+        // drained, so it is now safe to enable voice processing.
+        if (pending_listening_start_ && GetDeviceState() == kDeviceStateListening &&
+            audio_service_.IsPlaybackIdle()) {
+            pending_listening_start_ = false;
+            StartListeningAudio();
+        }
+    }
+
+    if (bits & MAIN_EVENT_TOGGLE_CHAT) {
+        HandleToggleChatEvent();
+    }
+
+    if (bits & MAIN_EVENT_START_LISTENING) {
+        HandleStartListeningEvent();
+    }
+
+    if (bits & MAIN_EVENT_STOP_LISTENING) {
+        HandleStopListeningEvent();
+    }
+
+    if ((bits & MAIN_EVENT_PROTOCOL_PENDING) && protocol_) {
+        protocol_->ProcessPending();
+    }
+
+    if (bits & MAIN_EVENT_SEND_AUDIO) {
+        while (auto packet = audio_service_.PopPacketFromSendQueue()) {
+            if (protocol_ && !protocol_->SendAudio(std::move(packet))) {
+                // Drop the remaining packets. Leaving them in the queue would
+                // stall the Opus codec task (it waits for queue space), which in
+                // turn deadlocks the whole audio input pipeline, as no new
+                // MAIN_EVENT_SEND_AUDIO event would ever be triggered again.
+                while (audio_service_.PopPacketFromSendQueue())
+                    ;
+                break;
+            }
+        }
+    }
+
+    if (bits & MAIN_EVENT_WAKE_WORD_DETECTED) {
+        HandleWakeWordDetectedEvent();
+    }
+
+    if (bits & MAIN_EVENT_VAD_CHANGE) {
+        if (GetDeviceState() == kDeviceStateListening) {
+            auto led = Board::GetInstance().GetLed();
+            led->OnStateChanged();
+        }
+    }
+
+    if (bits & MAIN_EVENT_CLOCK_TICK) {
+        clock_ticks_++;
+        auto display = Board::GetInstance().GetDisplay();
+        display->UpdateStatusBar();
+
+        // Print debug info every 10 seconds
+        if (clock_ticks_ % 10 == 0) {
+            SystemInfo::PrintHeapStats();
+            // SystemInfo::PrintTaskList();
+            // SystemInfo::PrintTaskCpuUsage(pdMS_TO_TICKS(1000));
+        }
+    }
+    if (bits & MAIN_EVENT_STARTUP_HINT_TIMEOUT) {
+        HideStartupWakeWordHint();
+    }
+
+    // 执行趟首快照的 lambda。执行期间嵌套 Schedule 的 lambda 落到下一趟。
+    for (auto& fn : batch) {
+        fn();
+    }
+
+    // ShowStartupWakeWordHint 在每趟末尾调用；它读 pending_events_ 判断本趟期间
+    // 是否又有状态变更（等价于原来的 xEventGroupGetBits）。
+    ShowStartupWakeWordHint();
+
+    // ---- 结尾复查（asynctcp 的关键防丢位）----
+    // 本趟处理期间又攒出了事件（含 lambda 里 Pend 的）：直接重排，标记不撒手。
+    if (pending_events_.load(std::memory_order_acquire) != 0) {
+        return true;
+    }
+    // 没有残留：先交还标记，再复查一次并抢回 —— 兜住"分派走过某一位之后
+    // 别的线程才置上"的位。抢不回来说明别人已经排了新的一棒，交给它。
+    scan_running_.store(false, std::memory_order_release);
+    if (pending_events_.load(std::memory_order_acquire) != 0 &&
+        !scan_running_.exchange(true, std::memory_order_acq_rel)) {
+        return true;
+    }
+    return false;
+}
+
+void Application::Run() {
+    // Initialize 期间的事件已累积在 pending_events_ 里；开闸后排一棒，
+    // 之后 app 的事件/状态/lambda 全部跑在 bg 的 ScanTask 上。主 task 随即返回。
+    pump_started_.store(true, std::memory_order_release);
+    Wake();
 }
 
 void Application::HandleNetworkConnectedEvent() {
@@ -403,8 +465,8 @@ void Application::ActivationTask() {
     // Initialize the protocol
     InitializeProtocol();
 
-    // Signal completion to main loop
-    xEventGroupSetBits(event_group_, MAIN_EVENT_ACTIVATION_DONE);
+    // Signal completion to the bg scan pump
+    Pend(MAIN_EVENT_ACTIVATION_DONE);
 }
 
 void Application::CheckAssetsVersion() {
@@ -583,7 +645,7 @@ void Application::InitializeProtocol() {
 
     protocol_->OnNetworkError([this](const std::string& message) {
         last_error_message_ = message;
-        xEventGroupSetBits(event_group_, MAIN_EVENT_ERROR);
+        Pend(MAIN_EVENT_ERROR);
     });
 
     protocol_->OnIncomingAudio([this](std::unique_ptr<AudioStreamPacket> packet) {
@@ -823,11 +885,11 @@ void Application::DismissAlert() {
     }
 }
 
-void Application::ToggleChatState() { xEventGroupSetBits(event_group_, MAIN_EVENT_TOGGLE_CHAT); }
+void Application::ToggleChatState() { Pend(MAIN_EVENT_TOGGLE_CHAT); }
 
-void Application::StartListening() { xEventGroupSetBits(event_group_, MAIN_EVENT_START_LISTENING); }
+void Application::StartListening() { Pend(MAIN_EVENT_START_LISTENING); }
 
-void Application::StopListening() { xEventGroupSetBits(event_group_, MAIN_EVENT_STOP_LISTENING); }
+void Application::StopListening() { Pend(MAIN_EVENT_STOP_LISTENING); }
 
 void Application::HandleToggleChatEvent() {
     auto state = GetDeviceState();
@@ -1151,7 +1213,7 @@ void Application::ShowStartupWakeWordHint() {
     // A coalesced activation/state event can queue another idle UI cleanup.
     // Wait for it before adding the hint, or ClearChatMessages() would erase it.
     if (!pending_startup_wake_word_hint_ ||
-        (xEventGroupGetBits(event_group_) & MAIN_EVENT_STATE_CHANGED)) {
+        (pending_events_.load(std::memory_order_acquire) & MAIN_EVENT_STATE_CHANGED)) {
         return;
     }
     pending_startup_wake_word_hint_ = false;
@@ -1190,7 +1252,7 @@ void Application::ShowStartupWakeWordHint() {
             .callback =
                 [](void* arg) {
                     auto app = static_cast<Application*>(arg);
-                    xEventGroupSetBits(app->event_group_, MAIN_EVENT_STARTUP_HINT_TIMEOUT);
+                    app->Pend(MAIN_EVENT_STARTUP_HINT_TIMEOUT);
                 },
             .arg = this,
             .dispatch_method = ESP_TIMER_TASK,
@@ -1313,26 +1375,13 @@ void Application::HandleNotificationFinished(uint32_t playback_id, bool success)
     StopNotification();
 }
 
-namespace {
-// my-background v2 的任务函数是 C 函数指针 bool(void*)，不能直接接捕获 lambda。
-// 这里用堆上 std::function 承载捕获状态，靠 free 回调释放。
-bool RunScheduledTask(void* arg) {
-    auto* fn = static_cast<std::function<void()>*>(arg);
-    (*fn)();
-    return false;  // 已完成，不重排
-}
-void FreeScheduledTask(void* arg) {
-    delete static_cast<std::function<void()>*>(arg);
-}
-}  // namespace
-
 void Application::Schedule(std::function<void()>&& callback) {
-    auto* fn = new std::function<void()>(std::move(callback));
-    if (!MyBackground::GetInstance().Schedule("app_task", RunScheduledTask, FreeScheduledTask, fn)) {
-        // 入队失败：TaskWrapper 未构造，需自行释放，避免泄漏
-        delete fn;
-        ESP_LOGE(TAG, "Failed to schedule background task");
+    // 并入事件泵：lambda 只是另一种 pending 事件，和状态位在同一趟里按序消费。
+    {
+        std::lock_guard<std::mutex> lock(scheduled_mutex_);
+        scheduled_tasks_.emplace_back(std::move(callback));
     }
+    Pend(MAIN_EVENT_SCHEDULE);
 }
 
 void Application::AbortSpeaking(AbortReason reason) {

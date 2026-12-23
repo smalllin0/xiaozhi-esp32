@@ -60,7 +60,7 @@ private:
     };
     using WaitPtr = std::shared_ptr<ConnectWait>;
 
-    /// @brief DNS task 的参数；task 结束后所有权转给 RunBegin / FreeBegin
+    /// @brief DNS task 的参数；task 结束后交给 mqtt_begin 一次性 lambda 持有
     struct ConnectCtx {
         std::shared_ptr<MqttClient> self;
         std::string host;               // 原域名，TLS 的 SNI / 证书名
@@ -75,8 +75,6 @@ private:
     };
 
     static void DnsTaskFn(void* arg);   // task：DNS + 字段校验，投递回 bg
-    static bool RunBegin(void* arg);    // bg：组装 Config/Events 并 Begin
-    static void FreeBegin(void* arg);   // bg 投递失败时收口
     void BeginOnBackground(ConnectCtx& ctx);
 
     my::MqttClient client_;

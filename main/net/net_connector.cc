@@ -1,14 +1,8 @@
 #include "net/net_connector.h"
-
 #include <esp_log.h>
-
 #include <utility>
-
 #include "net/net_util.h"  // InitTlsClient
 
-namespace {
-const char* TAG = "NetConnector";
-}  // namespace
 
 NetConnector::~NetConnector() { Close(); }
 

@@ -65,9 +65,8 @@ public:
     void Initialize();
 
     /**
-     * Run the main event loop
-     * This function runs in the main task and never returns.
-     * It handles all events including network, state changes, and user interactions.
+     * 启动事件扫描（asynctcp 式）：不再常驻阻塞等待。
+     * 主 task 调用本函数后即可返回；事件统一由 bg 上的 ScanTask 扫描 pending 位驱动。
      */
     void Run();
 
@@ -84,7 +83,7 @@ public:
      * Schedule a callback to be executed on the shared background task
      */
     void Schedule(std::function<void()>&& callback);
-    void NotifyProtocolPending() { xEventGroupSetBits(event_group_, MAIN_EVENT_PROTOCOL_PENDING); }
+    void NotifyProtocolPending() { Pend(MAIN_EVENT_PROTOCOL_PENDING); }
 
     /**
      * Alert with status, message, emotion and optional sound
@@ -154,7 +153,22 @@ private:
     std::function<bool()> local_playback_hook_;
     /// @brief 上一次因为本地播放而 abort 服务器的时间（us），用于节流
     std::atomic<int64_t>  last_local_abort_us_{0};
-    EventGroupHandle_t event_group_ = nullptr;
+
+    // ---- asynctcp 式事件泵 ----
+    // 所有事件生产者只置位 + Wake，真正的分派统一在 bg 的 ScanPass 里做。
+    // 16 个 pending 位与上面的 MAIN_EVENT_* 一一对应。
+    std::atomic<uint32_t> pending_events_{0};
+    // 保证同一时刻只有一个扫描节点在队/在跑（对齐 ConnPump 的 scan_running_）。
+    std::atomic<bool> scan_running_{false};
+    // Schedule() 投递的 lambda 并入同一队列：由 ScanPass 在事件位分派之后 drain，
+    // 保住 "SetDeviceState(X); Schedule(lambda)" 里"先更新状态/UI，后跑 lambda"的顺序。
+    std::deque<std::function<void()>> scheduled_tasks_;
+    std::mutex scheduled_mutex_;
+    // Initialize 期间事件只累积不唤醒；Run() 置位后扫描泵才开始消费。
+    // 与原来 EventGroup 累积到 Run() 才 waitBits 的语义一致，避免 display/audio
+    // 尚未就绪时 bg 抢先处理 Initialize 中置上的状态事件。
+    std::atomic<bool> pump_started_{false};
+
     esp_timer_handle_t clock_timer_handle_ = nullptr;
     esp_timer_handle_t startup_wake_word_hint_timer_ = nullptr;
     DeviceStateMachine state_machine_;
@@ -179,6 +193,11 @@ private:
     int clock_ticks_ = 0;
     TaskHandle_t activation_task_handle_ = nullptr;
 
+    // ---- asynctcp 式事件泵 ----
+    void Pend(uint32_t bits);       // 置位 + 唤醒扫描节点
+    void Wake();                    // 排一个扫描节点（running 标记去重）
+    static bool ScanTask(void* arg);// bg 节点函数，返回是否重排
+    bool ScanPass();                // 扫描一趟，返回是否还有残留
 
     // Event handlers
     void HandleStateChangedEvent();

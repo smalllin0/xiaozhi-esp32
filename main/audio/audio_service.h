@@ -241,8 +241,6 @@ private:
     static bool BgEncodeTask(void* arg);
     static bool BgDecodeTask(void* arg);
     static bool BgOutputTask(void* arg);
-    static bool BgPlaySoundTask(void* arg);
-    static void BgPlaySoundFree(void* arg);
 
     void ScheduleEncodeTask();
     void ScheduleDecodeTask();

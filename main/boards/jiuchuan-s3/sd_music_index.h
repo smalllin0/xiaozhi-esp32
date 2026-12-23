@@ -45,6 +45,13 @@ public:
         size_t      songs;  // 音乐数量
     };
 
+    /// @brief 搜索结果（按匹配度降序）
+    struct Match {
+        int         score;  // 相关度，越高越可信
+        std::string name;   // 本文件名（不含目录、不含扩展名），调试/展示用
+        std::string path;   // 相对挂载点路径
+    };
+
     static SdMusicIndex& GetInstance();
     void StartScan(SdCard* card);
     bool Ensure(SdCard& card);
@@ -53,7 +60,7 @@ public:
     bool PickRandom(Category* out) const;
     bool Find(const std::string& key, Category* out) const;
     std::vector<std::string> FilesOf(const std::string& key) const;
-    std::vector<std::string> Search(const std::string& keyword, size_t limit) const;
+    std::vector<Match> Search(const std::string& keyword, size_t limit) const;
 
 private:
     SdMusicIndex()  = default;

@@ -26,13 +26,6 @@
 
 #define TAG "AudioService"
 
-namespace {
-struct PlaySoundData {
-    AudioService* service;
-    std::string ogg;
-};
-}  // namespace
-
 AudioService::AudioService() { event_group_ = xEventGroupCreate(); }
 
 AudioService::~AudioService() {
@@ -876,20 +869,12 @@ void AudioService::NotifyOutputActive() {
 void AudioService::PlaySound(const std::string_view& ogg) {
     // Copy the view: the source (often a string literal table or a protocol
     // buffer) may disappear before the background task runs.
-    auto* data = new PlaySoundData{this, std::string(ogg)};
-    if (!MyBackground::GetInstance().Schedule("ogg_play", BgPlaySoundTask, BgPlaySoundFree, data)) {
-        delete data;
+    std::string sound(ogg);
+    if (!MyBackground::GetInstance().Schedule(
+            "ogg_play", [this, sound = std::move(sound)]() { DemuxAndQueueSound(sound); })) {
         ESP_LOGE(TAG, "Failed to schedule OGG playback");
     }
 }
-
-bool AudioService::BgPlaySoundTask(void* arg) {
-    auto* data = static_cast<PlaySoundData*>(arg);
-    data->service->DemuxAndQueueSound(data->ogg);
-    return false;
-}
-
-void AudioService::BgPlaySoundFree(void* arg) { delete static_cast<PlaySoundData*>(arg); }
 
 void AudioService::DemuxAndQueueSound(const std::string& ogg) {
     if (service_stopped_.load() || codec_ == nullptr) {

@@ -1,18 +1,5 @@
 ## IDF Component Manager Manifest File
 ## simple-xiaozhi: 只保留 jiuchuan-s3 与 xmini C3 / C3 V3 实际用到的组件。
-##
-## 网络层全部改用 smallin 自建组件（my-wifi / my-tls / my-asynctcp /
-## my-asyncwebserver / my-mqtt / my-asyncudp），不再依赖 78/esp-ml307 的
-## AT 模组实现与 78/esp-wifi-connect 的配网栈。
-##
-## 这些组件的最新版（my-tls 0.4.0 多域名、my-asynctcp 1.7.1、
-## my-background 2.1.1 …）registry 包已同步，可直接从仓库拉；只有个别组件
-## registry 版本不够或有编译错误，才用 override_path 指向本地 ComponentsDev
-## 源码库（见下方注释，条件满足后删掉 override_path 即可切回 registry）。
-## my-mqtt 本地已升到 0.5.0（std::function 事件 + on_connect_done + PublishRef），
-## registry 最新仍是 0.3.1 的 C 回调，故也走本地 override。
-## my-sysinfo 本地修了 %zu 打印（newlib-nano 不支持，会原样输出 "zu"），
-## registry 1.1.1 仍用 %zu，故走本地 override。
 dependencies:
   # 字体与资源（assets.cc 依赖 cbin_font.h / noto_font_bundle.h）
   78/xiaozhi-fonts: ~2.0.0
@@ -34,46 +21,24 @@ dependencies:
   espressif/led_strip: ~3.0.3
   espressif/adc_battery_estimation: ^0.2.2
 
-  # ---- smallin 自建组件 ----
-  # 能从组件仓库拉的一律走仓库（组件名 smallin__xxx）。
-  smallin/my-audio-player: ^0.6.0
-  smallin/my-nvs: ^1.2.0
-  smallin/my-dns: ^0.1.0
-  smallin/my-asyncudp: ^1.2.0
-  # override 组件的传递依赖不会被自动解析：下面 4 个 override 组件用到了
-  # my-linklist / reflect_cpp，所以在这里显式钉死（均从仓库拉）。
-  smallin/my-linklist: ^1.4.0
   espp/reflect_cpp: '>=1.4.8'
 
-  # 以下 3 个暂时只能走本地源码（组件名 = 本地目录名）：
-  #   my-asyncwebserver：本地 2.2.0 拆成 aw::HttpProtocol（事件型协议引擎）+ aw::AsyncHttpClient
-  #                  （URL/DNS/TCP/TLS/超时/异步回调）；body 流式、chunked 上传。已删除同步门面。
-  #                  registry 2.0.3 还只有完成回调 + max_aggregate 截断，OTA 固件会被截掉。
-  #   my-mqtt：本地 0.5.0 把 Events 改成 std::function，新增一次性 on_connect_done
-  #            （连接结果走回调，不再轮询 CONNACK）和 PublishRef（借用 buffer，绕过 8KB 上限）。
-  #            registry 0.3.1 仍是 C 回调 + 无连接完成回调，故走本地 override。
-  #   my-sysinfo：本地把 %zu 改成 %u（newlib-nano 的 printf 不支持 %zu，会原样打印 "zu"）。
-  #               registry 1.1.1 仍是 %zu，故走本地 override。
-
-  smallin/my-asyncwebserver:
-    version: '>=2.2.0'
-    override_path: ../../ComponentsDev/components/my-asyncwebserver
-
-  smallin/my-mqtt:
-    version: '>=0.5.0'
-    override_path: ../../ComponentsDev/components/my-mqtt
-
-  smallin/my-sysinfo:
-    version: '>=1.1.1'
-    override_path: ../../ComponentsDev/components/my-sysinfo
 
   ## Required IDF version
   idf:
     version: '>=6.0.1'
   espressif/fmt: ^12.2.0
 
-  smallin/my-background: ^2.1.1
   smallin/my-asynctcp: ^1.7.1
   smallin/my-wifi: ^1.2.2
   smallin/my-storage: ^2.0.0
-  smallin/my-tls: '>=0.4.0'
+  smallin/my-tls: '>=0.4.2'
+  smallin/my-sysinfo: '>=1.1.2'
+  smallin/my-mqtt: '>=0.5.0'
+  smallin/my-audio-player: ^0.6.0
+  smallin/my-nvs: ^1.2.0
+  smallin/my-dns: ^0.1.0
+  smallin/my-asyncudp: ^1.2.0
+  smallin/my-linklist: ^1.4.0
+  smallin/my-asyncwebserver: ^2.3.0
+  smallin/my-background: '>=2.1.2'

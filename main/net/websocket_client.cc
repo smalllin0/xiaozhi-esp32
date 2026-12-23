@@ -24,36 +24,17 @@ namespace {
     constexpr uint32_t kDnsTaskStack = 4096;
 }  // namespace
 
-// 把任意 lambda 投递到 bg 的通用包装（MyBackground 的 RunFn 是裸函数指针）
+// my-background 2.1.2 起可直接投递 std::function<void()> 一次性任务，
+// 捕获对象随节点析构自动释放。这里只处理 ConnectDone 的判空与失败日志。
 namespace {
-    struct BgLambda {
-        std::function<void()> fn;
-    };
-    bool RunBgLambda(void* arg) {
-        auto* task = static_cast<BgLambda*>(arg);
-        task->fn();
-        // 所有权归 FreeBgLambda（RunFn 返回 false 后节点析构时调用一次）
-        return false;
-    }
-    void FreeBgLambda(void* arg) { delete static_cast<BgLambda*>(arg); }
-
-    bool PostBg(std::function<void()> fn, const char* name) {
-        auto* task = new (std::nothrow) BgLambda{std::move(fn)};
-        if (task == nullptr) {
-            return false;
-        }
-        if (!MyBackground::GetInstance().Schedule(name, RunBgLambda, FreeBgLambda, task)) {
-            delete task;
-            return false;
-        }
-        return true;
-    }
-
     void PostConnectDone(WebSocket::ConnectDone done, NetworkError error) {
         if (!done) {
             return;
         }
-        PostBg([done = std::move(done), error]() { done(error); }, "ws_conn_done");
+        if (!MyBackground::GetInstance().Schedule(
+                "ws_conn_done", [done = std::move(done), error]() { done(error); })) {
+            ESP_LOGE(TAG, "Failed to schedule websocket connect done");
+        }
     }
 }  // namespace
 
@@ -92,7 +73,7 @@ struct WebSocketClient::Impl : std::enable_shared_from_this<Impl> {
 
     WaitPtr pending_wait;  // mutex 保护
 
-    // 连接超时：esp_timer 回调在定时器任务上，PostTask 回 bg 再收口
+    // 连接超时：esp_timer 回调在定时器任务上，投递回 bg 再收口
     esp_timer_handle_t connect_timer{nullptr};
     struct TimerCtx {
         std::weak_ptr<Impl> self;
@@ -315,13 +296,11 @@ struct WebSocketClient::Impl : std::enable_shared_from_this<Impl> {
         auto* ctx = static_cast<TimerCtx*>(arg);
         auto weak = ctx->self;
         const auto gen = ctx->generation.load(std::memory_order_acquire);
-        PostBg(
-            [weak, gen]() {
-                if (auto self = weak.lock()) {
-                    self->OnConnectTimeout(gen);
-                }
-            },
-            "ws_conn_timeout");
+        MyBackground::GetInstance().Schedule("ws_conn_timeout", [weak, gen]() {
+            if (auto self = weak.lock()) {
+                self->OnConnectTimeout(gen);
+            }
+        });
     }
 };
 
@@ -343,12 +322,10 @@ namespace {
             ctx->error = NetworkError::DnsFailed();
         }
         auto impl = ctx->impl;
-        if (!PostBg([ctx]() {
-                    ctx->impl->BeginConnect(ctx->wait, ctx->parts, ctx->ip, ctx->error);
-                    delete ctx;
-                },
-                "ws_begin")) 
-        {
+        if (!MyBackground::GetInstance().Schedule("ws_begin", [ctx]() {
+                ctx->impl->BeginConnect(ctx->wait, ctx->parts, ctx->ip, ctx->error);
+                delete ctx;
+            })) {
             // 投递失败：只能在这里收口（done 由 PostConnectDone 回流 bg）
             auto wait = ctx->wait;
             const auto error = ctx->error.code != NetworkErrc::Unknown
@@ -359,38 +336,6 @@ namespace {
         }
         vTaskDelete(nullptr);
     }
-
-    struct WsSendTask {
-        std::shared_ptr<WebSocketClient::Impl> impl;
-        std::string payload;
-        bool binary{false};
-    };
-    bool RunSend(void* arg) {
-        auto* task = static_cast<WsSendTask*>(arg);
-        task->impl->SendNow(task->payload, task->binary);
-        // 所有权归 FreeSend，不能在这里 delete
-        return false;
-    }
-    void FreeSend(void* arg) { delete static_cast<WsSendTask*>(arg); }
-
-    struct WsCommandTask {
-        std::shared_ptr<WebSocketClient::Impl> impl;
-        enum class Kind { kPing, kShutdown } kind{Kind::kPing};
-    };
-    bool RunCommand(void* arg) {
-        auto* task = static_cast<WsCommandTask*>(arg);
-        if (task->kind == WsCommandTask::Kind::kPing) {
-            std::lock_guard<std::mutex> lock(task->impl->mutex);
-            if (task->impl->client != nullptr) {
-                task->impl->client->Ping();
-            }
-        } else {
-            task->impl->Shutdown();
-        }
-        // 所有权归 FreeCommand，不能在这里 delete
-        return false;
-    }
-    void FreeCommand(void* arg) { delete static_cast<WsCommandTask*>(arg); }
 
 }  // namespace
 
@@ -413,16 +358,8 @@ WebSocketClient::~WebSocketClient()
     }
     if (MyBackground::GetInstance().OnBackgroundThread()) {
         impl->Shutdown();
-    } else {
-        auto* task = new (std::nothrow) WsCommandTask{impl, WsCommandTask::Kind::kShutdown};
-        if (task == nullptr) {
-            impl->Shutdown();
-            return;
-        }
-        if (!MyBackground::GetInstance().Schedule("ws_close", RunCommand, FreeCommand, task)) {
-            impl->Shutdown();
-            delete task;
-        }
+    } else if (!MyBackground::GetInstance().Schedule("ws_close", [impl]() { impl->Shutdown(); })) {
+        impl->Shutdown();
     }
 }
 
@@ -505,13 +442,12 @@ bool WebSocketClient::Send(const void* data, size_t len, bool binary, bool fin)
         return true;
     }
 
-    auto* task = new (std::nothrow) WsSendTask{impl_, std::move(payload), binary};
-    if (task == nullptr) {
-        return false;
-    }
-    if (!MyBackground::GetInstance().Schedule("ws_send", RunSend, FreeSend, task)) {
+    auto impl = impl_;
+    if (!MyBackground::GetInstance().Schedule(
+            "ws_send", [impl, payload = std::move(payload), binary]() {
+                impl->SendNow(payload, binary);
+            })) {
         ESP_LOGW(TAG, "Failed to schedule websocket send");
-        delete task;
         return false;
     }
     return true;
@@ -529,10 +465,14 @@ void WebSocketClient::Ping()
         }
         return;
     }
-    auto* task = new (std::nothrow) WsCommandTask{impl_, WsCommandTask::Kind::kPing};
-    if (task != nullptr &&
-        !MyBackground::GetInstance().Schedule("ws_ping", RunCommand, FreeCommand, task)) {
-        delete task;
+    auto impl = impl_;
+    if (!MyBackground::GetInstance().Schedule("ws_ping", [impl]() {
+            std::lock_guard<std::mutex> lock(impl->mutex);
+            if (impl->client != nullptr) {
+                impl->client->Ping();
+            }
+        })) {
+        ESP_LOGW(TAG, "Failed to schedule websocket ping");
     }
 }
 
@@ -552,9 +492,8 @@ void WebSocketClient::Close()
         impl_->Shutdown();
         return;
     }
-    auto* task = new (std::nothrow) WsCommandTask{impl_, WsCommandTask::Kind::kShutdown};
-    if (task != nullptr &&
-        !MyBackground::GetInstance().Schedule("ws_close", RunCommand, FreeCommand, task)) {
-        delete task;
+    auto impl = impl_;
+    if (!MyBackground::GetInstance().Schedule("ws_close", [impl]() { impl->Shutdown(); })) {
+        impl->Shutdown();
     }
 }

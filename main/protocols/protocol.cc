@@ -3,37 +3,11 @@
 
 #include <esp_log.h>
 
-#include <new>
 #include <utility>
 
 #include "my_background.h"
 
 #define TAG "Protocol"
-
-namespace {
-
-    // 投递到 MyBackground 的闭包容器。
-    // new/delete 成对：ctx 的所有权只归 FreeBgFn —— 节点析构时调用一次，
-    // 无论 RunBgFn 是否执行过（执行完返回 false 或被 Clear 取消都会析构）。
-    // Schedule 失败时 TaskWrapper 未构造，由调用点自行 delete。
-    struct BgFnContext {
-        std::function<void()> fn;
-    };
-
-    // 后台任务体：执行闭包一次，返回 false 表示任务完成、不重排。
-    bool RunBgFn(void* arg) {
-        auto* ctx = static_cast<BgFnContext*>(arg);
-        if (ctx->fn) {
-            ctx->fn();
-        }
-        // 不能在这里 delete，否则 FreeBgFn 会二次释放
-        return false;
-    }
-
-    // 节点析构时的释放回调（执行一次即可，不需要区分是否 Run 过）。
-    void FreeBgFn(void* arg) { delete static_cast<BgFnContext*>(arg); }
-
-}  // namespace
 
 /// @brief 设置协议启动成功
 OpResult ProtocolOk() { return OpResult{.ok = true}; }
@@ -244,13 +218,9 @@ void Protocol::PostTask(std::function<void()> fn) {
         fn();
         return;
     }
-    auto* ctx = new (std::nothrow) BgFnContext{std::move(fn)};
-    if (ctx == nullptr) {
-        return;
-    }
-    // Schedule 失败时由本函数负责释放（框架此时不会调用 FreeFn）。
-    if (!MyBackground::GetInstance().Schedule("protocol_task", RunBgFn, FreeBgFn, ctx)) {
-        delete ctx;
+    // my-background 2.1.2 的 std::function 重载：捕获对象随节点析构自动释放，
+    // Schedule 失败时捕获对象也不会泄漏，无需手工 new/delete。
+    if (!MyBackground::GetInstance().Schedule("protocol_task", std::move(fn))) {
         ESP_LOGE(TAG, "Failed to schedule protocol task");
     }
 }

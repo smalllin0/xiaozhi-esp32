@@ -53,37 +53,29 @@ void MqttClient::DnsTaskFn(void* arg)
     }
 
     // 连接必须由 bg 线程发起：组件状态机只在 bg 上改，事件回调也在 bg 上跑。
-    if (!MyBackground::GetInstance().Schedule("mqtt_begin", &MqttClient::RunBegin,
-                                              &MqttClient::FreeBegin, ctx)) {
-        // 投递失败：连接结果只能在这里收口（仍在 DNS task，done 由上层 PostTask 回流）
-        auto done = std::move(ctx->done);
-        auto error = ctx->error.code == NetworkErrc::Unknown ? NetworkError::NetworkUnavailable()
-                                                             : ctx->error;
-        delete ctx;
+    // 自定义 deleter 承接原 FreeBegin 语义：任务被 Clear 或 lambda 析构时仍有 done 可收口。
+    auto shared = std::shared_ptr<ConnectCtx>(ctx, [](ConnectCtx* p) {
+        if (p != nullptr && p->done) {
+            auto done = std::move(p->done);
+            done(NetworkError::NetworkUnavailable());
+        }
+        delete p;
+    });
+    auto self = shared->self;
+    if (!MyBackground::GetInstance().Schedule("mqtt_begin", [self, shared]() {
+            self->BeginOnBackground(*shared);
+        })) {
+        // 投递失败：用更具体的 DNS 错误收口，并清掉 done 防止 deleter 再报一次。
+        auto done = std::move(shared->done);
+        shared->done = nullptr;
+        auto error = shared->error.code == NetworkErrc::Unknown
+                         ? NetworkError::NetworkUnavailable()
+                         : shared->error;
         if (done) {
             done(error);
         }
     }
     vTaskDelete(nullptr);
-}
-
-bool MqttClient::RunBegin(void* arg) 
-{
-    auto* ctx = static_cast<ConnectCtx*>(arg);
-    ctx->self->BeginOnBackground(*ctx);
-    // ctx 的所有权归 FreeBegin：RunFn 返回 false 后节点析构会调用它。
-    // 这里再 delete 就是二次释放（tlsf_free: block already marked as free）。
-    return false;
-}
-
-void MqttClient::FreeBegin(void* arg) 
-{
-    auto* ctx = static_cast<ConnectCtx*>(arg);
-    auto done = std::move(ctx->done);
-    delete ctx;
-    if (done) {
-        done(NetworkError::NetworkUnavailable());
-    }
 }
 
 void MqttClient::BeginOnBackground(ConnectCtx& ctx) 
@@ -185,8 +177,6 @@ void MqttClient::BeginOnBackground(ConnectCtx& ctx)
         }
         const std::string topic_text = topic != nullptr ? topic : "";
         const std::string payload_text(reinterpret_cast<const char*>(payload), len);
-        ESP_LOGI(TAG, "MQTT message received: topic=%s len=%u", topic_text.c_str(),
-                 static_cast<unsigned>(len));
         events_.on_message(topic_text, payload_text);
     };
     events.on_error = [this](const char* message) {
@@ -271,10 +261,10 @@ bool MqttClient::Publish(const std::string topic, const std::string payload, int
     // 借用 payload 绕过组件 8KB 上限：shared_ptr 保活到组件的 on_done 回调触发。
     // on_done 回传的 payload 指针固定为 buffer->data()，这里只关心生命周期，不使用它。
     auto buffer = std::make_shared<std::string>(payload);
-    const bool ok = client_.PublishRef(topic.c_str(), buffer->data(), buffer->size(),
+    const bool ok = client_.PublishRef(topic.c_str(), 
+                                        buffer->data(), 
+                                        buffer->size(),
                                        [buffer](const void*) {}, static_cast<uint8_t>(qos));
-    ESP_LOGI(TAG, "MQTT publish %s: topic=%s len=%u qos=%d", ok ? "queued" : "rejected",
-             topic.c_str(), static_cast<unsigned>(payload.size()), qos);
     return ok;
 }
 
@@ -285,8 +275,6 @@ bool MqttClient::Subscribe(const std::string topic, int qos)
         return false;
     }
     const bool ok = client_.Subscribe(topic.c_str(), static_cast<uint8_t>(qos));
-    ESP_LOGI(TAG, "MQTT subscribe %s: topic=%s qos=%d", ok ? "queued" : "rejected", topic.c_str(),
-             qos);
     return ok;
 }
 
