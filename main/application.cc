@@ -10,6 +10,7 @@
 #include "my_nvs.h"
 #include "my_sysInfo.h"
 #include "text_glyph_payload.h"
+#include "user_agent.h"
 #include "websocket_protocol.h"
 
 // my-background v2.0.0 头文件声明了 BgLock::mux 但组件源码未提供定义，
@@ -72,7 +73,7 @@ void Application::Initialize() {
     auto display = board.GetDisplay();
     display->SetupUI();
     // Print board name/version info
-    display->SetChatMessage("system", SystemInfo::GetUserAgent().c_str());
+    display->SetChatMessage("system", GetUserAgent().c_str());
 
     // Setup the audio service
     auto codec = board.GetAudioCodec();

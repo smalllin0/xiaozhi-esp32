@@ -6,6 +6,7 @@
 #include "net/net_util.h"
 #include "net/http_await.h"
 #include "my_sysInfo.h"
+#include "user_agent.h"
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -104,7 +105,7 @@ HttpRequest Ota::BuildRequest(const std::string& method, const std::string& url)
     request.method = method;
     request.url = url;
 
-    auto user_agent = SystemInfo::GetUserAgent();
+    auto user_agent = GetUserAgent();
     request.headers.push_back({"Activation-Version", has_serial_number_ ? "2" : "1"});
     request.headers.push_back({"Device-Id", SystemInfo::GetMacAddress()});
     request.headers.push_back({"Client-Id", board.GetUuid()});
